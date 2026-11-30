@@ -1,11 +1,12 @@
 //@version=6
-indicator("M15 MSS | Hidden Liquidity SMT V1.5", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+indicator("M15 MSS | Hidden Liquidity SMT V1.6", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
 // Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
 // For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
 // Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
 // One BSL and one SSL pair per family, refreshed continuously after sweep checks.
 // A matching swing is chosen within +/- matchMinutes among CONFIRMED, fresh M15 pivots.
-// A true liquidity is the origin of a wick-confirmed MSS displacement, if it is a strict pivot.
+// Independent local BOS probes; a true liquidity is the fresh swing extreme left by a wick MSS.
+// Search fresh MSS origins newest-to-oldest, independently for BSL and SSL.
 
 // Feed-independent matching: classify by instrument ticker, not provider.
 // Each scanner input is independently selectable; an opened supported chart
@@ -79,6 +80,15 @@ type Level
     varip int side = 0  // +1 BSL, -1 SSL
     varip bool genuine = false
 
+// Each confirmed swing can seed a local BOS without inheriting a distant trend.
+type BosProbe
+    varip float origin = na
+    varip int stamp = na
+    varip int side = 0
+    varip float retracement = na
+    varip bool wickOK = false
+    varip bool bodyOK = false
+
 type Asset
     varip int last15 = na
     varip int t1 = na
@@ -90,24 +100,19 @@ type Asset
     varip float h2 = na
     varip float l2 = na
     varip float c2 = na
-    varip float lastRawH = na
-    varip float lastRawL = na
-    varip int trend = 0
-    varip float impulse = na
-    varip int impulseT = na
-    varip float ret = na
-    varip int retT = na
-    varip bool retPivot = false
-    varip bool wickOK = false
-    varip bool bodyOK = false
-    varip float active = na
-    varip bool mssUsed = false
+    varip float upActive = na
+    varip float upExtreme = na
+    varip int upExtremeT = na
+    varip float downActive = na
+    varip float downExtreme = na
+    varip int downExtremeT = na
     varip float price = na
     varip int liveT = na
     varip float liveH = na
     varip float liveL = na
     varip float liveC = na
     varip array<Level> levels = na
+    varip array<BosProbe> probes = na
 
 type PairSide
     varip int side = 0
@@ -132,6 +137,7 @@ if barstate.isfirst
     for i = 0 to 11
         Asset a = Asset.new()
         a.levels := array.new<Level>()
+        a.probes := array.new<BosProbe>()
         array.push(assets,a)
         PairSide p = PairSide.new()
         p.side := i % 2 == 0 ? 1 : -1
@@ -155,8 +161,7 @@ method promote(Asset a, float price, int stamp, int side) =>
     true
 
 method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
-    if not na(t) and (na(a.last15) or t > a.last15)
-        // New confirmed pivot: middle wick strictly exceeds both neighbors.
+    if not na(t) and not na(h) and not na(l) and not na(o) and not na(c) and (na(a.last15) or t > a.last15)
         bool pivotH = not na(a.h2) and a.h1 > a.h2 and a.h1 > h
         bool pivotL = not na(a.l2) and a.l1 < a.l2 and a.l1 < l
         a.prune(h,l,t)
@@ -164,69 +169,74 @@ method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
             array.push(a.levels,Level.new(a.h1,a.t1,1,false))
         if pivotL
             array.push(a.levels,Level.new(a.l1,a.t1,-1,false))
-        // MSS is contact of the ACTIVE, previously BOS-confirmed retracement.
-        // The structural trend itself changes on body close, as in the prior engine.
-        bool bearTouch = a.trend == 1 and not na(a.active) and l <= a.active
-        bool bullTouch = a.trend == -1 and not na(a.active) and h >= a.active
-        if (bearTouch or bullTouch) and not a.mssUsed
-            a.promote(a.impulse,a.impulseT,bearTouch ? 1 : -1)
-            a.mssUsed := true
-        bool shiftDown = bearTouch and c < a.active
-        bool shiftUp = bullTouch and c > a.active
+        // Consume only a previously BOS-confirmed active reference.
+        // An MSS needs wick contact, not a close; each reference fires once.
+        // Use the preceding extreme, avoiding an assumed sequence within an outside bar.
+        if not na(a.upActive)
+            if l <= a.upActive
+                a.promote(a.upExtreme,a.upExtremeT,1)
+                a.upActive := na
+                a.upExtreme := na
+                a.upExtremeT := na
+            else if h > a.upExtreme
+                a.upExtreme := h
+                a.upExtremeT := t
+        if not na(a.downActive)
+            if h >= a.downActive
+                a.promote(a.downExtreme,a.downExtremeT,-1)
+                a.downActive := na
+                a.downExtreme := na
+                a.downExtremeT := na
+            else if l < a.downExtreme
+                a.downExtreme := l
+                a.downExtremeT := t
+
         bool downWick = not na(a.l1) and l < a.l1
         bool upWick = not na(a.h1) and h > a.h1
         bool downBody = (not na(a.c1) and c < math.min(a.o1,a.c1)) or (not na(a.c2) and c < math.min(a.o2,a.c2))
         bool upBody = (not na(a.c1) and c > math.max(a.o1,a.c1)) or (not na(a.c2) and c > math.max(a.o2,a.c2))
-        if shiftDown or shiftUp
-            a.trend := shiftDown ? -1 : 1
-            a.impulse := shiftDown ? l : h
-            a.impulseT := t
-            a.active := na
-            a.mssUsed := false
-            a.ret := na
-            a.retT := na
-            a.retPivot := false
-            a.wickOK := false
-            a.bodyOK := false
-        else if a.trend == 0
-            // Bootstrap only. Raw pivots do not generate genuine MSS liquidity.
-            bool seedUp = not na(a.lastRawH) and h > a.lastRawH
-            bool seedDn = not na(a.lastRawL) and l < a.lastRawL
-            if seedUp != seedDn
-                a.trend := seedUp ? 1 : -1
-                a.impulse := seedUp ? h : l
-                a.impulseT := t
-        else
-            bool up = a.trend == 1
-            bool bos = up ? h > a.impulse : l < a.impulse
-            // The right neighbor of a pivot can be the BOS bar itself.
-            if not na(a.retT) and a.retT == a.t1 and (up ? pivotL : pivotH)
-                a.retPivot := true
-            if bos
-                // Only the already completed retracement counts; an outside
-                // BOS candle has unknown intrabar order at M15 resolution.
-                if a.wickOK and a.bodyOK and not na(a.ret)
-                    a.active := a.ret
-                    a.mssUsed := false
-                a.impulse := up ? h : l
-                a.impulseT := t
-                a.ret := na
-                a.retT := na
-                a.retPivot := false
-                a.wickOK := false
-                a.bodyOK := false
-            else
-                float r = up ? l : h
-                if na(a.ret) or (up ? r < a.ret : r > a.ret)
-                    a.ret := r
-                    a.retT := t
-                    a.retPivot := false
-                a.wickOK := a.wickOK or (up ? downWick : upWick)
-                a.bodyOK := a.bodyOK or (up ? downBody : upBody)
+        // Every confirmed swing seeds its own local retracement search.
+        // The right-hand confirmation candle is the first retracement candle.
         if pivotH
-            a.lastRawH := a.h1
+            array.push(a.probes,BosProbe.new(a.h1,a.t1,1,l,downWick,downBody))
         if pivotL
-            a.lastRawL := a.l1
+            array.push(a.probes,BosProbe.new(a.l1,a.t1,-1,h,upWick,upBody))
+        int newestUp = na
+        int newestDown = na
+        float newUpRef = na
+        float newDownRef = na
+        int n = array.size(a.probes)
+        if n > 0
+            for j = n-1 to 0
+                BosProbe q = array.get(a.probes,j)
+                bool isUp = q.side == 1
+                bool broke = isUp ? h > q.origin : l < q.origin
+                if t-q.stamp > historyDays*dayMs
+                    array.remove(a.probes,j)
+                else if broke
+                    // Require both retracement conditions BEFORE the BOS candle.
+                    // The BOS candle's own range cannot retrospectively qualify the retracement.
+                    if q.wickOK and q.bodyOK and not na(q.retracement)
+                        if isUp and (na(newestUp) or q.stamp > newestUp)
+                            newestUp := q.stamp
+                            newUpRef := q.retracement
+                        if not isUp and (na(newestDown) or q.stamp > newestDown)
+                            newestDown := q.stamp
+                            newDownRef := q.retracement
+                    array.remove(a.probes,j)
+                else
+                    q.retracement := isUp ? math.min(q.retracement,l) : math.max(q.retracement,h)
+                    q.wickOK := q.wickOK or (isUp ? downWick : upWick)
+                    q.bodyOK := q.bodyOK or (isUp ? downBody : upBody)
+        // Latest completed local BOS wins in each direction. No global trend lock.
+        if not na(newUpRef)
+            a.upActive := newUpRef
+            a.upExtreme := h
+            a.upExtremeT := t
+        if not na(newDownRef)
+            a.downActive := newDownRef
+            a.downExtreme := l
+            a.downExtremeT := t
         a.o2 := a.o1
         a.h2 := a.h1
         a.l2 := a.l1
@@ -241,15 +251,18 @@ method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
             a.price := c
     true
 
-method nearest(Asset a, int side) =>
+// Right-to-left search by actual swing formation time, not by price distance.
+// Reverse iteration also handles an older pivot becoming genuine later.
+method newest(Asset a, int side) =>
     Level best = na
-    for v in a.levels
-        bool correctSide = not na(a.price) and (side == 1 ? v.p > a.price : v.p < a.price)
-        if v.genuine and v.side == side and correctSide
-            if na(best)
+    int n = array.size(a.levels)
+    if n > 0
+        for j = n-1 to 0
+            Level v = array.get(a.levels,j)
+            bool correctSide = not na(a.price) and (side == 1 ? v.p > a.price : v.p < a.price)
+            if v.genuine and v.side == side and correctSide
                 best := v
-            else if (side == 1 ? v.p < best.p : v.p > best.p) or (v.p == best.p and v.t > best.t)
-                best := v
+                break
     best
 
 method twin(Asset a, Level lead, int side) =>
@@ -272,8 +285,8 @@ f_diagnostic(PairSide p, Asset a, Asset b) =>
     else if na(a.last15) or na(b.last15)
         result := na(a.last15) and na(b.last15) ? "Both M15 feeds missing" : na(a.last15) ? "Main M15 feed missing" : "Partner M15 feed missing"
     else
-        Level la = a.nearest(p.side)
-        Level lb = b.nearest(p.side)
+        Level la = a.newest(p.side)
+        Level lb = b.newest(p.side)
         if na(la) and na(lb)
             result := "No fresh MSS level"
         else
@@ -298,8 +311,8 @@ method retire(Asset a, float price, int stamp, int side) =>
 // Refresh BOTH sides after processing already monitored sweeps and pruning.
  // Do not lock an old pair until a sweep if a newer eligible pair appears.
 method refreshPair(PairSide p, Asset a, Asset b, int now) =>
-    Level la = a.nearest(p.side)
-    Level lb = b.nearest(p.side)
+    Level la = a.newest(p.side)
+    Level lb = b.newest(p.side)
     bool found = false
     if not na(la) or not na(lb)
         bool aLeads = not na(la) and (na(lb) or la.t >= lb.t)

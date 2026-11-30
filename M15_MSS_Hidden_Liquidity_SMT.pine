@@ -1,5 +1,5 @@
 //@version=6
-indicator("M15 MSS | Hidden Liquidity SMT V1.3", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+indicator("M15 MSS | Hidden Liquidity SMT V1.4", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
 // Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
 // For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
 // Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
@@ -12,7 +12,7 @@ indicator("M15 MSS | Hidden Liquidity SMT V1.3", overlay=true, scale=scale.none,
 // always overrides its own slot with the exact chart dataset.
 string g = "Six fixed pairs | any TradingView data provider"
 string s0 = input.symbol("VANTAGE:XAUUSD", "Gold", group=g)
-string s1 = input.symbol("TVC:SILVER", "Silver", group=g)
+string s1 = input.symbol("VANTAGE:XAGUSD", "Silver", group=g)
 string s2 = input.symbol("IG:NASDAQ", "Nasdaq", group=g)
 string s3 = input.symbol("TVC:SPX", "S&P 500", group=g)
 string s4 = input.symbol("CRYPTO:BTCUSD", "Bitcoin", group=g)
@@ -205,7 +205,7 @@ method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
             if bos
                 // Only the already completed retracement counts; an outside
                 // BOS candle has unknown intrabar order at M15 resolution.
-                if a.wickOK and a.bodyOK and a.retPivot and not na(a.ret)
+                if a.wickOK and a.bodyOK and not na(a.ret)
                     a.active := a.ret
                     a.mssUsed := false
                 a.impulse := up ? h : l
@@ -263,6 +263,28 @@ method twin(Asset a, Level lead, int side) =>
             else if (side == 1 ? v.p > best.p : v.p < best.p) or (v.p == best.p and math.abs(v.t-lead.t) < math.abs(best.t-lead.t))
                 best := v
     best
+
+// Explain why a ray is missing without inventing or relaxing an SMT match.
+f_diagnostic(PairSide p, Asset a, Asset b) =>
+    string result = ""
+    if p.armed
+        result := "Marked"
+    else if na(a.last15) or na(b.last15)
+        result := na(a.last15) and na(b.last15) ? "Both M15 feeds missing" : na(a.last15) ? "Main M15 feed missing" : "Partner M15 feed missing"
+    else
+        Level la = a.nearest(p.side)
+        Level lb = b.nearest(p.side)
+        if na(la) and na(lb)
+            result := "No fresh MSS level"
+        else
+            bool aLeads = not na(la) and (na(lb) or la.t >= lb.t)
+            Level leader = aLeads ? la : lb
+            Level follower = aLeads ? b.twin(leader,p.side) : a.twin(leader,p.side)
+            if na(follower)
+                result := "No fresh twin within " + str.tostring(matchMinutes) + "m"
+            else
+                result := "Waiting for synchronized feed"
+    result
 
 method retire(Asset a, float price, int stamp, int side) =>
     int n = array.size(a.levels)
@@ -427,8 +449,13 @@ if barstate.islast
     else if idx < 0
         table.cell(notice,0,0,"Scanner active | chart not in configured pairs",text_color=color.white,bgcolor=color.gray)
     else
-        table.cell(notice,0,0,"M15 MSS | "+(higherChart ? "Display | " : "Live scanner | ")+array.get(symbols,idx),text_color=color.white,bgcolor=color.new(color.black,30))
         int base = idx-idx%2
+        Asset da = array.get(assets,base)
+        Asset db = array.get(assets,base+1)
+        PairSide dbsl = array.get(pairs,base)
+        PairSide dssl = array.get(pairs,base+1)
+        string statusText = "M15 MSS | " + array.get(symbols,base) + " / " + array.get(symbols,base+1) + "\nBSL: " + f_diagnostic(dbsl,da,db) + "\nSSL: " + f_diagnostic(dssl,da,db)
+        table.cell(notice,0,0,statusText,text_color=color.white,bgcolor=color.new(color.black,15))
         bool mainChart = idx%2==0
         for j = 0 to 1
             PairSide p = array.get(pairs,base+j)

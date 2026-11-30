@@ -1,6 +1,7 @@
 //@version=6
-indicator("M15 MSS | Hidden Liquidity SMT V1.6", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
-// Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
+indicator("M15 MSS | Hidden Liquidity SMT V1.7", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+// Standard time-based charts, M1 and above. BOS/pivots use closed M15 bars;
+// live wick MSS can promote an already confirmed, fresh M15 swing.
 // For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
 // Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
 // One BSL and one SSL pair per family, refreshed continuously after sweep checks.
@@ -111,6 +112,9 @@ type Asset
     varip float liveH = na
     varip float liveL = na
     varip float liveC = na
+    varip int running15 = na
+    varip float runningHigh = na
+    varip float runningLow = na
     varip array<Level> levels = na
     varip array<BosProbe> probes = na
 
@@ -154,10 +158,37 @@ method prune(Asset a, float hi, float lo, int now) =>
     true
 
 method promote(Asset a, float price, int stamp, int side) =>
+    bool found = false
     // No synthetic true level: its origin must be an existing strict, fresh pivot.
     for v in a.levels
         if v.t == stamp and v.p == price and v.side == side
             v.genuine := true
+            found := true
+            break
+    found
+
+// On each available M1 update, detect contact with a confirmed M15 BOS reference.
+// Do not promote an old origin if the developing M15 candle has exceeded it.
+// If its pivot is not yet confirmed, the closed-M15 engine resolves it.
+method liveMss(Asset a, int now) =>
+    int bucket = int(math.floor(now / 900000.0)) * 900000
+    if na(a.running15) or bucket != a.running15
+        a.running15 := bucket
+        a.runningHigh := a.liveH
+        a.runningLow := a.liveL
+    else
+        a.runningHigh := math.max(a.runningHigh,a.liveH)
+        a.runningLow := math.min(a.runningLow,a.liveL)
+    if not na(a.upActive) and not na(a.upExtreme) and a.runningLow <= a.upActive and a.runningHigh < a.upExtreme
+        if a.promote(a.upExtreme,a.upExtremeT,1)
+            a.upActive := na
+            a.upExtreme := na
+            a.upExtremeT := na
+    if not na(a.downActive) and not na(a.downExtreme) and a.runningHigh >= a.downActive and a.runningLow > a.downExtreme
+        if a.promote(a.downExtreme,a.downExtremeT,-1)
+            a.downActive := na
+            a.downExtreme := na
+            a.downExtremeT := na
     true
 
 method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
@@ -296,7 +327,7 @@ f_diagnostic(PairSide p, Asset a, Asset b) =>
             if na(follower)
                 result := "No fresh twin within " + str.tostring(matchMinutes) + "m"
             else
-                result := "Waiting for synchronized feed"
+                result := "Waiting for next feed update"
     result
 
 method retire(Asset a, float price, int stamp, int side) =>
@@ -393,6 +424,7 @@ f_step(int stepTime) =>
         Asset a = array.get(assets,i)
         if a.liveT == stepTime and not na(a.liveH) and not na(a.liveL)
             a.prune(a.liveH,a.liveL,stepTime)
+            a.liveMss(stepTime)
             // Use the latest observed market close for the following selection.
             if not na(a.liveC)
                 a.price := a.liveC
@@ -401,7 +433,10 @@ f_step(int stepTime) =>
         Asset b = array.get(assets,2*i+1)
         for sideIndex = 0 to 1
             PairSide p = array.get(pairs,2*i+sideIndex)
-            if a.liveT == stepTime and b.liveT == stepTime
+            // A new true liquidity on EITHER asset must lead immediately.
+            // Use the other asset's latest known fresh confirmed swings even when
+            // the feeds do not produce a candle at the exact same minute.
+            if (a.liveT == stepTime or b.liveT == stepTime) and not na(a.price) and not na(b.price)
                 p.refreshPair(a,b,stepTime)
             if not na(p.oldEnd) and (stepTime+60000)-p.oldEnd >= dayMs
                 p.oldEnd := na

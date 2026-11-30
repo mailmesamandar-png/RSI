@@ -1,9 +1,9 @@
 //@version=6
-indicator("M15 MSS | Hidden Liquidity SMT V1.4", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+indicator("M15 MSS | Hidden Liquidity SMT V1.5", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
 // Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
 // For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
 // Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
-// One BSL and one SSL pair per family, locked until the first touch on either asset.
+// One BSL and one SSL pair per family, refreshed continuously after sweep checks.
 // A matching swing is chosen within +/- matchMinutes among CONFIRMED, fresh M15 pivots.
 // A true liquidity is the origin of a wick-confirmed MSS displacement, if it is a strict pivot.
 
@@ -268,7 +268,7 @@ method twin(Asset a, Level lead, int side) =>
 f_diagnostic(PairSide p, Asset a, Asset b) =>
     string result = ""
     if p.armed
-        result := "Marked"
+        result := "Marked | origin " + str.format_time(p.leader == 0 ? p.ta : p.tb,"MMM dd HH:mm","America/New_York") + " ET"
     else if na(a.last15) or na(b.last15)
         result := na(a.last15) and na(b.last15) ? "Both M15 feeds missing" : na(a.last15) ? "Main M15 feed missing" : "Partner M15 feed missing"
     else
@@ -295,23 +295,30 @@ method retire(Asset a, float price, int stamp, int side) =>
                 array.remove(a.levels,j)
     true
 
-method arm(PairSide p, Asset a, Asset b, int now) =>
-    if not p.armed
-        Level la = a.nearest(p.side)
-        Level lb = b.nearest(p.side)
-        if not na(la) or not na(lb)
-            bool aLeads = not na(la) and (na(lb) or la.t >= lb.t)
-            Level leader = aLeads ? la : lb
-            Level follower = aLeads ? b.twin(leader,p.side) : a.twin(leader,p.side)
-            // Do not mark a random candle if a confirmed fresh twin is absent.
-            if not na(follower)
-                p.pa := aLeads ? leader.p : follower.p
-                p.ta := aLeads ? leader.t : follower.t
-                p.pb := aLeads ? follower.p : leader.p
-                p.tb := aLeads ? follower.t : leader.t
+// Refresh BOTH sides after processing already monitored sweeps and pruning.
+ // Do not lock an old pair until a sweep if a newer eligible pair appears.
+method refreshPair(PairSide p, Asset a, Asset b, int now) =>
+    Level la = a.nearest(p.side)
+    Level lb = b.nearest(p.side)
+    bool found = false
+    if not na(la) or not na(lb)
+        bool aLeads = not na(la) and (na(lb) or la.t >= lb.t)
+        Level leader = aLeads ? la : lb
+        Level follower = aLeads ? b.twin(leader,p.side) : a.twin(leader,p.side)
+        if not na(follower)
+            float nextPa = aLeads ? leader.p : follower.p
+            int nextTa = aLeads ? leader.t : follower.t
+            float nextPb = aLeads ? follower.p : leader.p
+            int nextTb = aLeads ? follower.t : leader.t
+            if not p.armed or p.ta != nextTa or p.tb != nextTb or p.pa != nextPa or p.pb != nextPb
+                p.pa := nextPa
+                p.ta := nextTa
+                p.pb := nextPb
+                p.tb := nextTb
                 p.leader := aLeads ? 0 : 1
-                p.armed := true
                 p.armedT := now
+            found := true
+    p.armed := found
     true
 
 // M1 payload includes the last completed native M15 candle. Nested request
@@ -340,8 +347,6 @@ f_step(int stepTime) =>
             PairSide p = array.get(pairs,2*i+sideIndex)
             bool aNow = a.liveT == stepTime and not na(a.liveH) and not na(a.liveL)
             bool bNow = b.liveT == stepTime and not na(b.liveH) and not na(b.liveL)
-            if aNow and bNow
-                p.arm(a,b,stepTime)
             bool hitA = p.armed and aNow and (p.side == 1 ? a.liveH >= p.pa : a.liveL <= p.pa)
             bool hitB = p.armed and bNow and (p.side == 1 ? b.liveH >= p.pb : b.liveL <= p.pb)
             if hitA or hitB
@@ -384,7 +389,7 @@ f_step(int stepTime) =>
         for sideIndex = 0 to 1
             PairSide p = array.get(pairs,2*i+sideIndex)
             if a.liveT == stepTime and b.liveT == stepTime
-                p.arm(a,b,stepTime)
+                p.refreshPair(a,b,stepTime)
             if not na(p.oldEnd) and (stepTime+60000)-p.oldEnd >= dayMs
                 p.oldEnd := na
 

@@ -1,8 +1,4 @@
-"""Six-market M5 ADX(14) signal bot: TradingView readings -> Telegram alerts.
-
-This service receives MAER v4 setup-ready observations; it does NOT execute trades.
-Run one application worker with persistent SQLite storage.
-"""
+"""M15 MSS Hidden Liquidity SMT: TradingView sweep events to Telegram. No trade execution."""
 from __future__ import annotations
 
 import asyncio
@@ -22,15 +18,15 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-LOG = logging.getLogger("adx_signal_monitor")
+LOG = logging.getLogger("m15_mss_monitor")
 logging.basicConfig(level=logging.INFO)
 # The HTTP client logs the complete Telegram API URL at INFO level,
 # which would expose the bot token in hosting logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 PAIRS = ("XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY")
 NEW_YORK_TZ = ZoneInfo("America/New_York")
-STATUS_BUTTON = "📊 ADX Status"
-AUDIT_BUTTON = "📋 ADX Event Audit"
+STATUS_BUTTON = "📊 SMT Status"
+AUDIT_BUTTON = "📋 SMT Event Audit"
 SIGNAL_RETENTION_MS = 24 * 60 * 60 * 1000
 STATUS_KEYBOARD = {
     "keyboard": [[{"text": STATUS_BUTTON}], [{"text": AUDIT_BUTTON}]],
@@ -41,104 +37,33 @@ STATUS_KEYBOARD = {
 
 
 
-class ADXReading(BaseModel):
-    """One last-completed M5 ADX(14) reading for a specific instrument."""
+class SweepEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal[3]
-    ticker: Literal["XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY"]
-    source: str = Field(min_length=5, max_length=90)
-    bar_time: int = Field(gt=1_500_000_000_000)
-    timeframe: Literal["5"]
-    period: Literal[14]
-    adx: float = Field(ge=0, le=100)
+    event: Literal["M15_MSS_LIQUIDITY_SWEEP"]
+    event_id: str = Field(min_length=10, max_length=512)
+    main: str = Field(min_length=3, max_length=90, pattern=r"^[A-Za-z0-9_.!:/-]+$")
+    follower: str = Field(min_length=3, max_length=90, pattern=r"^[A-Za-z0-9_.!:/-]+$")
+    side: Literal["BSL", "SSL"]
+    status: Literal["A_ONLY", "B_ONLY", "BOTH", "A_PEER_UNKNOWN", "B_PEER_UNKNOWN"]
+    event_time: int = Field(gt=1500000000000)
+    time_et: str = Field(min_length=19, max_length=19)
+    main_level: float = Field(gt=0, allow_inf_nan=False)
+    follower_level: float = Field(gt=0, allow_inf_nan=False)
 
     def check_logic(self) -> None:
-        # Different NASDAQ-family contracts share one NASDAQ signal gate.
-        if ":" not in self.source:
-            raise ValueError("source must include an exchange/broker prefix")
-        approved_feeds = {
-            "XAUUSD": "VANTAGE:XAUUSD",
-            "BTCUSD": "CRYPTO:BTCUSD",
-            "EURUSD": "FX_IDC:EURUSD",
-            "USDJPY": "FX_IDC:USDJPY",
-            "EURJPY": "FX_IDC:EURJPY",
-        }
-        if self.ticker == "NASDAQ":
-            if not self.source.startswith("IG:"):
-                raise ValueError("NASDAQ must use the selected IG symbol")
-        elif self.source != approved_feeds[self.ticker]:
-            raise ValueError("source does not match selected ADX data provider")
-        if self.bar_time > int(time.time() * 1000) + 2 * 60 * 1000:
-            raise ValueError("bar_time is in the future")
-
-
-class MAERM5(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    bar_time: int = Field(gt=1_500_000_000_000)
-    adx: float = Field(ge=0, le=100)
-    direction: Literal["BUY", "SELL", "NEUTRAL"]
-    ema: float | None
-    close: float | None
-
-
-class MAERSignal(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    direction: Literal["BUY", "SELL"]
-    trigger_time: int = Field(gt=1_500_000_000_000)
-    ready_time: int = Field(gt=1_500_000_000_000)
-
-
-class MAERMarket(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    ticker: Literal["XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY"]
-    source: str = Field(min_length=5, max_length=90)
-    timeframe: Literal["5"]
-    period: Literal[14]
-    m5: list[MAERM5] = Field(max_length=6)
-    rsi_timeframe: Literal["1"]
-    rsi_period: Literal[14]
-    rsi: float | None = Field(ge=0, le=100)
-    rsi_status: Literal[0, 30, 50, 70]
-    previous_rsi_status: Literal[0, 30, 50, 70]
-    rsi50_event: bool
-    signal: MAERSignal | None
-
-
-class MAERBatch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: Literal[4]
-    event_time: int = Field(gt=1_500_000_000_000)
-    markets: list[MAERMarket] = Field(min_length=1, max_length=6)
-
-
-def validate_maer_batch(batch: MAERBatch) -> None:
-    now = int(time.time() * 1000)
-    if batch.event_time > now + 120000:
-        raise ValueError("event_time is in the future")
-    if len({m.ticker for m in batch.markets}) != len(batch.markets):
-        raise ValueError("duplicate market")
-    for market in batch.markets:
-        # Reuse the existing feed whitelist, even for RSI-only updates.
-        ADXReading(version=3, ticker=market.ticker, source=market.source,
-                   bar_time=batch.event_time, timeframe="5", period=14,
-                   adx=0).check_logic()
-        for reading in market.m5:
-            ADXReading(version=3, ticker=market.ticker, source=market.source,
-                       bar_time=reading.bar_time, timeframe="5", period=14,
-                       adx=reading.adx).check_logic()
-        signal = market.signal
-        if signal:
-            if not signal.trigger_time <= signal.ready_time <= batch.event_time + 120000:
-                raise ValueError("invalid signal chronology")
-            if market.rsi_status == 0 or market.previous_rsi_status == 0:
-                raise ValueError("unknown RSI history")
-            if market.rsi_status != 50 and not market.rsi50_event:
-                raise ValueError("RSI is not ready")
-            for reading in market.m5:
-                if reading.bar_time == signal.trigger_time and (
-                    reading.direction != signal.direction or reading.adx < 30
-                ):
-                    raise ValueError("signal disagrees with trigger reading")
+        now = int(time.time() * 1000)
+        if not now - SIGNAL_RETENTION_MS < self.event_time <= now + 120000:
+            raise ValueError("event timestamp outside live window")
+        if self.main == self.follower or ":" not in self.main or ":" not in self.follower:
+            raise ValueError("invalid pair")
+        bits = self.event_id.split("|")
+        if len(bits) != 5 or bits[:3] != [self.main, self.follower, self.side]:
+            raise ValueError("invalid event identity")
+        if not all(x.isdigit() and 1500000000000 < int(x) <= self.event_time for x in bits[3:]):
+            raise ValueError("invalid liquidity timestamps")
+        dt = datetime.fromtimestamp(self.event_time / 1000, tz=timezone.utc).astimezone(NEW_YORK_TZ)
+        if self.time_et != dt.strftime("%Y-%m-%d %H:%M:%S"):
+            raise ValueError("inconsistent Eastern timestamp")
 
 
 def env_required(name: str, min_len: int) -> str:
@@ -189,66 +114,22 @@ def initialize_db() -> None:
                 attempts INTEGER NOT NULL DEFAULT 0,
                 available_at REAL NOT NULL DEFAULT 0
             );
-            CREATE TABLE IF NOT EXISTS signal_messages (
-                chat_id INTEGER NOT NULL,
-                message_id INTEGER NOT NULL,
-                signal_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL,
-                PRIMARY KEY(chat_id,message_id)
+            CREATE TABLE IF NOT EXISTS smt_events (
+                event_id TEXT PRIMARY KEY,
+                event_time INTEGER NOT NULL,
+                main TEXT NOT NULL,
+                follower TEXT NOT NULL,
+                side TEXT NOT NULL,
+                status TEXT NOT NULL,
+                main_level REAL NOT NULL,
+                follower_level REAL NOT NULL,
+                body TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS signal_expiry_idx
-                ON signal_messages(expires_at_ms);
-            CREATE TABLE IF NOT EXISTS maer_signals (
-                ticker TEXT NOT NULL,
-                trigger_time INTEGER NOT NULL,
-                ready_time INTEGER NOT NULL,
-                direction TEXT NOT NULL,
-                PRIMARY KEY(ticker, trigger_time)
-            );
-            CREATE TABLE IF NOT EXISTS adx_latest (
-                ticker TEXT PRIMARY KEY,
-                bar_time INTEGER NOT NULL,
-                adx REAL NOT NULL,
-                source TEXT NOT NULL,
-                armed INTEGER NOT NULL,
-                received_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS adx_audit (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticker TEXT NOT NULL,
-                bar_time INTEGER NOT NULL,
-                adx REAL NOT NULL,
-                source TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                task_id TEXT UNIQUE,
-                delivery_status TEXT NOT NULL DEFAULT 'not_applicable'
-            );
-            CREATE INDEX IF NOT EXISTS adx_audit_time_idx
-                ON adx_audit(bar_time);
+            CREATE INDEX IF NOT EXISTS smt_event_time_idx ON smt_events(event_time);
             """
         )
-        # Retire unsent legacy ADX-only notifications, preserving audit history.
-        conn.execute("DELETE FROM outbox WHERE id LIKE 'adx:%'")
-        # Delivered trading signals remain permanently in chat.
-        # Cancel pending legacy signal-deletion tasks before the worker starts.
-        conn.execute("DELETE FROM outbox WHERE id LIKE 'delete_signal:%'")
-        # One-time retirement of old model data. Never delete new ADX alerts
-        # after a service restart: their 24-hour lifecycle is handled by worker.
-        converted = conn.execute(
-            "SELECT 1 FROM settings WHERE key='adx_migrated_v3'"
-        ).fetchone()
-        if not converted:
-            conn.execute(
-                "DELETE FROM outbox WHERE id LIKE 'rsi:%' OR id LIKE 'replay:%' "
-                "OR id LIKE 'h1double:%' OR id LIKE 'status:%' "
-                "OR id LIKE 'delete_replay:%'"
-            )
-            for table in ("latest", "pair_latest", "pair_audit", "rsi_signal_gate",
-                          "scan_jobs", "replay_messages", "h1_double_sweeps"):
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            conn.execute(
-                "INSERT INTO settings(key,value) VALUES('adx_migrated_v3','1')"
-            )
+        # Retire pending old-model events; keep delivered messages and pairing records.
+        conn.execute("DELETE FROM outbox WHERE id LIKE 'adx:%' OR id LIKE 'maer:%' OR id LIKE 'rsi:%' OR id LIKE 'h1double:%' OR id LIKE 'replay:%' OR id LIKE 'delete_signal:%' OR id LIKE 'status:%'")
         # Keep previously paired users, including upgraded legacy accounts.
         old_owner = conn.execute(
             "SELECT value FROM settings WHERE key='paired_chat'"
@@ -285,147 +166,50 @@ def enqueue(conn: sqlite3.Connection, unique_id: str, chat_id: int, body: str) -
     )
 
 
-def format_signal_time(bar_time_ms: int) -> str:
-    """M5 bar close in New York; America/New_York handles EST/EDT automatically."""
-    closed_utc = datetime.fromtimestamp(bar_time_ms / 1000, tz=timezone.utc)
-    return closed_utc.astimezone(NEW_YORK_TZ).strftime("%Y-%m-%d %H:%M %Z")
+def format_sweep(item: SweepEvent) -> str:
+    a, b = item.main.split(":")[-1], item.follower.split(":")[-1]
+    dt = datetime.fromtimestamp(item.event_time / 1000, tz=timezone.utc).astimezone(NEW_YORK_TZ)
+    states = {
+        "A_ONLY": f"{a} swept | {b} untouched",
+        "B_ONLY": f"{b} swept | {a} untouched",
+        "BOTH": f"{a} & {b} swept — no SMT",
+        "A_PEER_UNKNOWN": f"{a} swept | {b} data unavailable",
+        "B_PEER_UNKNOWN": f"{b} swept | {a} data unavailable",
+    }
+    tag = "Potential SMT" if item.status in ("A_ONLY", "B_ONLY") else "Liquidity sweep"
+    return f"{a} / {b} — {item.side} | M15\n{states[item.status]}\n{tag} — {dt:%Y-%m-%d %H:%M} ET"
 
 
-def accept_adx_reading(item: ADXReading) -> bool:
-    """Detect *rising* M5 ADX crossing 30; only readings below 30 rearm.
-
-    No alert is generated on a downward crossing. Crossings are derived from
-    consecutive confirmed readings, not trusted event flags from TradingView.
-    All state changes and notification queues are committed atomically.
-    """
+def accept_sweep(item: SweepEvent) -> bool:
     item.check_logic()
+    body = format_sweep(item)
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        prior = conn.execute(
-            "SELECT bar_time,adx,armed,source FROM adx_latest WHERE ticker=?",
-            (item.ticker,),
-        ).fetchone()
-        if prior and item.bar_time <= prior["bar_time"]:
-            conn.rollback()
-            return False
-
-        source_changed = bool(prior and prior["source"] != item.source)
-        # A new provider has different ADX history: establish a fresh
-        # baseline, never manufacture a crossing from unlike price feeds.
-        armed = (int(prior["armed"]) if prior and not source_changed
-                 else int(item.adx < 30))
-        kind = "INITIAL" if prior is None or source_changed else "HEARTBEAT"
-        delivery = "not_applicable"
-        task_id = None
-        if prior and not source_changed:
-            previous = float(prior["adx"])
-            if item.adx < 30:
-                if not armed:
-                    kind = "RESET"
-                armed = 1
-            elif previous < 30 <= item.adx and armed:
-                kind = "CROSS30"
-                armed = 0
-                # ADX qualification is silent. Only a V4 ready signal
-                # may create a Telegram notification.
-                delivery = "silent_activation"
-            else:
-                # Above 30 without a new crossing cannot generate an alert.
-                armed = 0
-
-        conn.execute(
-            """INSERT INTO adx_latest(ticker,bar_time,adx,source,armed,received_at)
-               VALUES(?,?,?,?,?,?)
-               ON CONFLICT(ticker) DO UPDATE SET
-                   bar_time=excluded.bar_time,adx=excluded.adx,
-                   source=excluded.source,armed=excluded.armed,
-                   received_at=excluded.received_at""",
-            (item.ticker, item.bar_time, item.adx, item.source,
-             armed, int(time.time())),
-        )
-        if kind in ("CROSS30", "RESET"):
-            conn.execute(
-                """INSERT INTO adx_audit
-                   (ticker,bar_time,adx,source,kind,task_id,delivery_status)
-                   VALUES(?,?,?,?,?,?,?)""",
-                (item.ticker, item.bar_time, item.adx, item.source,
-                 kind, task_id, delivery),
-            )
-        conn.execute(
-            "DELETE FROM adx_audit WHERE bar_time < ?",
-            (item.bar_time - 7 * 24 * 60 * 60 * 1000,),
-        )
-        conn.commit()
-    if kind in ("CROSS30", "RESET"):
-        LOG.info("ADX M5 event=%s ticker=%s NY=%s value=%.3f delivery=%s",
-                 kind, item.ticker, format_signal_time(item.bar_time),
-                 item.adx, delivery)
-    return True
-
-
-def accept_maer_batch(batch: MAERBatch) -> int:
-    validate_maer_batch(batch)
-    accepted = 0
-    for market in batch.markets:
-        for reading in sorted(market.m5, key=lambda r: r.bar_time):
-            accepted += int(accept_adx_reading(ADXReading(
-                version=3, ticker=market.ticker, source=market.source,
-                bar_time=reading.bar_time, timeframe="5", period=14,
-                adx=reading.adx)))
-        signal = market.signal
-        if signal is None:
-            continue
-        now = int(time.time() * 1000)
-        if signal.ready_time + SIGNAL_RETENTION_MS <= now:
-            continue
-        with closing(db_connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            inserted = conn.execute(
-                "INSERT OR IGNORE INTO maer_signals(ticker,trigger_time,ready_time,direction) "
-                "VALUES(?,?,?,?)",
-                (market.ticker, signal.trigger_time, signal.ready_time, signal.direction),
-            ).rowcount
-            if inserted:
-                ready_et = datetime.fromtimestamp(signal.ready_time / 1000, tz=NEW_YORK_TZ)
-                body = f"{market.ticker}, {signal.direction.title()}, {ready_et.hour}:{ready_et.minute:02d} ET"
-                for chat_id in authorized_chats(conn):
-                    enqueue(conn, f"maer:{signal.ready_time}:{market.ticker}:{signal.trigger_time}:{chat_id}",
-                            chat_id, body)
-            conn.commit()
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO smt_events VALUES (?,?,?,?,?,?,?,?,?)",
+            (item.event_id, item.event_time, item.main, item.follower, item.side,
+             item.status, item.main_level, item.follower_level, body),
+        ).rowcount
         if inserted:
-            LOG.info("MAER V4 ready ticker=%s direction=%s", market.ticker, signal.direction)
-    LOG.info("MAER V4 accepted markets=%d new_m5=%d", len(batch.markets), accepted)
-    return accepted
+            for chat_id in authorized_chats(conn):
+                enqueue(conn, f"smt:{item.event_time}:{item.event_id}:{chat_id}", chat_id, body)
+        conn.commit()
+    if inserted:
+        LOG.info("M15 sweep accepted side=%s status=%s", item.side, item.status)
+    return bool(inserted)
 
 
 def signal_audit() -> str:
-    """One line per ticker with an ADX crossing in the last 24h, latest ADX."""
-    cutoff_ms = int(time.time() * 1000) - SIGNAL_RETENTION_MS
+    cutoff = int(time.time() * 1000) - SIGNAL_RETENTION_MS
     with closing(db_connect()) as conn:
-        rows = conn.execute(
-            """SELECT l.ticker,l.adx FROM adx_latest AS l
-               WHERE EXISTS (SELECT 1 FROM adx_audit AS a
-                             WHERE a.ticker=l.ticker AND a.kind='CROSS30'
-                             AND a.bar_time >= ?)""",
-            (cutoff_ms,),
-        ).fetchall()
-    if not rows:
-        return "No ADX events"
-    values = {row["ticker"]: row["adx"] for row in rows}
-    return "\n".join(f"{ticker}, {values[ticker]:.0f}" for ticker in PAIRS if ticker in values)
-
+        rows = conn.execute("SELECT body FROM smt_events WHERE event_time >= ? ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
+    return "\n\n".join(row["body"] for row in rows) if rows else "No M15 liquidity sweeps in the last 24h."
 
 
 def current_status() -> str:
-    """Latest confirmed M5 ADX, ticker and rounded integer only."""
     with closing(db_connect()) as conn:
-        values = {row["ticker"]: row["adx"] for row in conn.execute(
-            "SELECT ticker,adx FROM adx_latest"
-        ).fetchall()}
-    return "\n".join(
-        f"{ticker}, {values[ticker]:.0f}" if ticker in values else f"{ticker}, N/A"
-        for ticker in PAIRS
-    )
+        row = conn.execute("SELECT body FROM smt_events ORDER BY event_time DESC LIMIT 1").fetchone()
+    return "M15 MSS Hidden Liquidity SMT\nLast received event:\n" + (row["body"] if row else "None yet. Enable the new TradingView alert.")
 
 
 def handle_telegram_update(data: dict) -> None:
@@ -473,10 +257,10 @@ def handle_telegram_update(data: dict) -> None:
         elif not authorized:
             body = ("This Telegram chat is not paired. Send your private "
                     "pairing command: /start YOUR_PRIVATE_CODE")
-        elif command == "/audit" or text.strip() in (AUDIT_BUTTON, "📋 RSI Event Audit"):
+        elif command == "/audit" or text.strip() in (AUDIT_BUTTON, "📋 RSI Event Audit", "📋 ADX Event Audit"):
             body = signal_audit()
         elif command == "/scan" or text.strip() == "🔎 Scan Last 24h":
-            body = "Historical scan is unavailable. ADX signals and the 24-hour audit remain active."
+            body = "Historical scanning is unavailable. Use the SMT Event Audit for recent received signals."
         else:
             # The Current Status button and /status preserve existing behavior.
             body = current_status()
@@ -506,8 +290,7 @@ async def delivery_worker() -> None:
                         ("delete:", "delete_request:", "delete_replay:")
                     )
                     is_status = task_id.startswith("status:")
-                    is_live_signal = task_id.startswith("adx:")
-                    is_signal = is_live_signal or task_id.startswith("maer:")
+                    is_signal = task_id.startswith("smt:")
                     try:
                         if is_delete:
                             response = await client.post(
@@ -535,13 +318,6 @@ async def delivery_worker() -> None:
                             event_time_ms = int(task_id.split(":")[1])
                             if event_time_ms + SIGNAL_RETENTION_MS <= int(time.time() * 1000):
                                 with closing(db_connect()) as conn:
-                                    if is_live_signal:
-                                        base_task = task_id.rsplit(":", 1)[0]
-                                        conn.execute(
-                                            "UPDATE adx_audit SET delivery_status='expired' "
-                                            "WHERE task_id=? AND delivery_status='queued'",
-                                            (base_task,),
-                                        )
                                     conn.execute("DELETE FROM outbox WHERE id=?", (task_id,))
                                     conn.commit()
                                 continue
@@ -586,18 +362,6 @@ async def delivery_worker() -> None:
                                     enqueue(conn,
                                             f"delete_request:{row['chat_id']}:{req_message_id}",
                                             row["chat_id"], str(req_message_id))
-                            elif is_signal and event_time_ms is not None:
-                                if is_live_signal:
-                                    base_task = task_id.rsplit(":", 1)[0]
-                                    remaining = conn.execute(
-                                        "SELECT COUNT(*) FROM outbox WHERE id LIKE ? AND id != ?",
-                                        (base_task + ":%", task_id),
-                                    ).fetchone()[0]
-                                    if remaining == 0:
-                                        conn.execute(
-                                            "UPDATE adx_audit SET delivery_status='sent' WHERE task_id=?",
-                                            (base_task,),
-                                        )
                             # Legacy 'reply:' messages, if any, are not
                             # deleted automatically because their purpose is unknown.
                             conn.execute("DELETE FROM outbox WHERE id=?", (task_id,))
@@ -639,12 +403,12 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Six-Market ADX Signaller", docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title="M15 MSS Hidden Liquidity SMT", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    return {"ok": True, "model": "M15_MSS_HIDDEN_LIQUIDITY_SMT"}
 
 
 @app.post("/tradingview/{secret}")
@@ -654,53 +418,17 @@ async def tradingview_webhook(secret: str, request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     if int(request.headers.get("content-length", "0")) > 8000:
         raise HTTPException(status_code=413, detail="Payload too large")
-    payload = None
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
             raise ValueError("Expected JSON object")
-        if payload.get("version") == 4:
-            batch = MAERBatch.model_validate(payload)
-            accepted = accept_maer_batch(batch)
-            return {"ok": True, "version": 4, "new_readings": accepted}
-        # Legacy alerts cannot generate or overwrite MAER observations.
-        if payload.get("version") == 3:
-            ADXReading.model_validate(payload).check_logic()
+        if payload.get("version") in (3, 4):
             return {"ok": True, "ignored_legacy": True}
-        raise ValueError("unsupported protocol")
-
-
-    except Exception as ex:
-        # Safe diagnostics: NEVER log payload/body, URL (contains webhook
-        # secret), token, user data, or values of fields. Report error classes
-        # and pydantic field NAMES only.
-        if isinstance(ex, ValidationError):
-            fields = ",".join(
-                ".".join(str(p) for p in error["loc"]) + ":" + error["type"]
-                for error in ex.errors()
-            )
-        else:
-            fields = "-"
-        version = payload.get("version") if isinstance(payload, dict) else None
-        # Only constant, explicitly approved error labels may reach logs:
-        # never log incoming payloads, source strings, secrets or webhook paths.
-        known_reasons = {
-            "source must include an exchange/broker prefix": "missing_source_prefix",
-            "NASDAQ must use the selected IG symbol": "nasdaq_feed_mismatch",
-            "source does not match selected ADX data provider": "feed_mismatch",
-            "bar_time is in the future": "future_bar_time",
-        }
-        reason = known_reasons.get(str(ex), "other") if isinstance(ex, ValueError) else "-"
-        LOG.warning(
-            "TradingView webhook rejected status=422 version=%s content_type=%s "
-            "error=%s fields=%s reason=%s",
-            version if isinstance(version, int) else "unknown",
-            request.headers.get("content-type", "missing").split(";")[0][:40],
-            type(ex).__name__,
-            fields,
-            reason,
-        )
-        raise HTTPException(status_code=422, detail=type(ex).__name__) from ex
+        item = SweepEvent.model_validate(payload)
+        return {"ok": True, "accepted": accept_sweep(item)}
+    except (ValidationError, ValueError) as ex:
+        LOG.warning("TradingView SMT payload rejected: %s", type(ex).__name__)
+        raise HTTPException(status_code=422, detail="Invalid sweep event") from ex
 
 
 @app.post("/telegram")

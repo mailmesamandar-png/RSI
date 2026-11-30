@@ -1,5 +1,5 @@
 //@version=6
-indicator("M15 MSS | Hidden Liquidity SMT V1.2", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+indicator("M15 MSS | Hidden Liquidity SMT V1.3", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
 // Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
 // For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
 // Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
@@ -7,19 +7,53 @@ indicator("M15 MSS | Hidden Liquidity SMT V1.2", overlay=true, scale=scale.none,
 // A matching swing is chosen within +/- matchMinutes among CONFIRMED, fresh M15 pivots.
 // A true liquidity is the origin of a wick-confirmed MSS displacement, if it is a strict pivot.
 
-string g = "Fixed pairs (choose your exact TradingView feeds)"
-string s0 = input.symbol("OANDA:XAUUSD", "Gold", group=g)
-string s1 = input.symbol("OANDA:XAGUSD", "Silver", group=g)
-string s2 = input.symbol("OANDA:NAS100USD", "Nasdaq", group=g)
-string s3 = input.symbol("OANDA:SPX500USD", "S&P 500", group=g)
-string s4 = input.symbol("BITSTAMP:BTCUSD", "Bitcoin", group=g)
-string s5 = input.symbol("BITSTAMP:ETHUSD", "Ethereum", group=g)
-string s6 = input.symbol("OANDA:EURUSD", "EURUSD", group=g)
-string s7 = input.symbol("OANDA:GBPUSD", "GBPUSD", group=g)
-string s8 = input.symbol("OANDA:USDJPY", "USDJPY", group=g)
-string s9 = input.symbol("OANDA:CADJPY", "CADJPY", group=g)
-string s10 = input.symbol("OANDA:EURJPY", "EURJPY", group=g)
-string s11 = input.symbol("OANDA:GBPJPY", "GBPJPY", group=g)
+// Feed-independent matching: classify by instrument ticker, not provider.
+// Each scanner input is independently selectable; an opened supported chart
+// always overrides its own slot with the exact chart dataset.
+string g = "Six fixed pairs | any TradingView data provider"
+string s0 = input.symbol("VANTAGE:XAUUSD", "Gold", group=g)
+string s1 = input.symbol("TVC:SILVER", "Silver", group=g)
+string s2 = input.symbol("IG:NASDAQ", "Nasdaq", group=g)
+string s3 = input.symbol("TVC:SPX", "S&P 500", group=g)
+string s4 = input.symbol("CRYPTO:BTCUSD", "Bitcoin", group=g)
+string s5 = input.symbol("CRYPTO:ETHUSD", "Ethereum", group=g)
+string s6 = input.symbol("FX_IDC:EURUSD", "EURUSD", group=g)
+string s7 = input.symbol("FX_IDC:GBPUSD", "GBPUSD", group=g)
+string s8 = input.symbol("FX_IDC:USDJPY", "USDJPY", group=g)
+string s9 = input.symbol("FX_IDC:CADJPY", "CADJPY", group=g)
+string s10 = input.symbol("FX_IDC:EURJPY", "EURJPY", group=g)
+string s11 = input.symbol("FX_IDC:GBPJPY", "GBPJPY", group=g)
+
+// Exact names and explicitly recognized equivalents; no broad substring matches.
+f_slot(string name) =>
+    switch str.upper(name)
+        "XAUUSD" => 0
+        "GOLD" => 0
+        "XAGUSD" => 1
+        "SILVER" => 1
+        "USTEC" => 2
+        "NAS100" => 2
+        "NAS100USD" => 2
+        "US100" => 2
+        "NASDAQ" => 2
+        "NDX" => 2
+        "NQ1!" => 2
+        "US500" => 3
+        "SPX500" => 3
+        "SPX500USD" => 3
+        "SP500" => 3
+        "SPX" => 3
+        "ES1!" => 3
+        "BTCUSD" => 4
+        "ETHUSD" => 5
+        "EURUSD" => 6
+        "GBPUSD" => 7
+        "USDJPY" => 8
+        "CADJPY" => 9
+        "EURJPY" => 10
+        "GBPJPY" => 11
+        => -1
+
 int matchMinutes = input.int(30, "Hidden swing matching tolerance (minutes)", minval=0, maxval=120, step=15)
 int historyDays = input.int(30, "Maximum stored fresh swing age (days)", minval=1, maxval=90)
 bool alertsEnabled = input.bool(true, "Enable sweep webhook alerts")
@@ -29,6 +63,14 @@ bool higherChart = timeframe.in_seconds() > 60
 int dayMs = 86400000
 color yellow = color.rgb(255, 235, 0)
 var array<string> symbols = array.from(s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11)
+var int chartSlot = -1
+if barstate.isfirst
+    chartSlot := f_slot(syminfo.ticker)
+    // Also support an explicitly configured exact symbol with an unusual broker suffix.
+    if chartSlot < 0
+        chartSlot := array.indexof(symbols,ticker.standard(syminfo.tickerid))
+    if chartSlot >= 0
+        array.set(symbols,chartSlot,ticker.standard(syminfo.tickerid))
 
 // Intrabar state must survive Pine's rollback. All mutable scalar fields are varip.
 type Level
@@ -379,7 +421,7 @@ var table notice = table.new(position.top_right,1,1)
 if barstate.islast
     while array.size(drawings)>0
         line.delete(array.pop(drawings))
-    int idx = array.indexof(symbols,syminfo.tickerid)
+    int idx = chartSlot
     if not enabled
         table.cell(notice,0,0,"Use a standard time-based chart, M1 or higher",text_color=color.white,bgcolor=color.red)
     else if idx < 0

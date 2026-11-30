@@ -1,0 +1,400 @@
+//@version=6
+indicator("M15 MSS | Hidden Liquidity SMT V1.2", overlay=true, scale=scale.none, max_lines_count=20, dynamic_requests=true)
+// Standard time-based charts, M1 and above. Structure is calculated only from closed M15 bars.
+// For alerts keep a dedicated M1 chart running. Higher chart TFs replay available M1 intrabars.
+// Live M1 OHLC is used for touches; alerts run on host-chart updates, not on remote ticks.
+// One BSL and one SSL pair per family, locked until the first touch on either asset.
+// A matching swing is chosen within +/- matchMinutes among CONFIRMED, fresh M15 pivots.
+// A true liquidity is the origin of a wick-confirmed MSS displacement, if it is a strict pivot.
+
+string g = "Fixed pairs (choose your exact TradingView feeds)"
+string s0 = input.symbol("OANDA:XAUUSD", "Gold", group=g)
+string s1 = input.symbol("OANDA:XAGUSD", "Silver", group=g)
+string s2 = input.symbol("OANDA:NAS100USD", "Nasdaq", group=g)
+string s3 = input.symbol("OANDA:SPX500USD", "S&P 500", group=g)
+string s4 = input.symbol("BITSTAMP:BTCUSD", "Bitcoin", group=g)
+string s5 = input.symbol("BITSTAMP:ETHUSD", "Ethereum", group=g)
+string s6 = input.symbol("OANDA:EURUSD", "EURUSD", group=g)
+string s7 = input.symbol("OANDA:GBPUSD", "GBPUSD", group=g)
+string s8 = input.symbol("OANDA:USDJPY", "USDJPY", group=g)
+string s9 = input.symbol("OANDA:CADJPY", "CADJPY", group=g)
+string s10 = input.symbol("OANDA:EURJPY", "EURJPY", group=g)
+string s11 = input.symbol("OANDA:GBPJPY", "GBPJPY", group=g)
+int matchMinutes = input.int(30, "Hidden swing matching tolerance (minutes)", minval=0, maxval=120, step=15)
+int historyDays = input.int(30, "Maximum stored fresh swing age (days)", minval=1, maxval=90)
+bool alertsEnabled = input.bool(true, "Enable sweep webhook alerts")
+int rayWidth = input.int(2, "Yellow line width", minval=1, maxval=3)
+bool enabled = chart.is_standard and not na(timeframe.in_seconds()) and timeframe.in_seconds() >= 60
+bool higherChart = timeframe.in_seconds() > 60
+int dayMs = 86400000
+color yellow = color.rgb(255, 235, 0)
+var array<string> symbols = array.from(s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11)
+
+// Intrabar state must survive Pine's rollback. All mutable scalar fields are varip.
+type Level
+    varip float p = na
+    varip int t = na
+    varip int side = 0  // +1 BSL, -1 SSL
+    varip bool genuine = false
+
+type Asset
+    varip int last15 = na
+    varip int t1 = na
+    varip float o1 = na
+    varip float h1 = na
+    varip float l1 = na
+    varip float c1 = na
+    varip float o2 = na
+    varip float h2 = na
+    varip float l2 = na
+    varip float c2 = na
+    varip float lastRawH = na
+    varip float lastRawL = na
+    varip int trend = 0
+    varip float impulse = na
+    varip int impulseT = na
+    varip float ret = na
+    varip int retT = na
+    varip bool retPivot = false
+    varip bool wickOK = false
+    varip bool bodyOK = false
+    varip float active = na
+    varip bool mssUsed = false
+    varip float price = na
+    varip int liveT = na
+    varip float liveH = na
+    varip float liveL = na
+    varip float liveC = na
+    varip array<Level> levels = na
+
+type PairSide
+    varip int side = 0
+    varip float pa = na
+    varip float pb = na
+    varip int ta = na
+    varip int tb = na
+    varip int leader = na
+    varip bool armed = false
+    varip int armedT = na
+    varip float oldPa = na
+    varip float oldPb = na
+    varip int oldTa = na
+    varip int oldTb = na
+    varip int oldEnd = na
+    varip bool oldHitA = false
+    varip bool oldHitB = false
+
+varip array<Asset> assets = array.new<Asset>()
+varip array<PairSide> pairs = array.new<PairSide>()
+if barstate.isfirst
+    for i = 0 to 11
+        Asset a = Asset.new()
+        a.levels := array.new<Level>()
+        array.push(assets,a)
+        PairSide p = PairSide.new()
+        p.side := i % 2 == 0 ? 1 : -1
+        array.push(pairs,p)
+
+method prune(Asset a, float hi, float lo, int now) =>
+    int n = array.size(a.levels)
+    if n > 0
+        for j = n-1 to 0
+            Level v = array.get(a.levels,j)
+            bool hit = now > v.t and (v.side == 1 ? hi >= v.p : lo <= v.p)
+            if hit or now-v.t > historyDays*dayMs
+                array.remove(a.levels,j)
+    true
+
+method promote(Asset a, float price, int stamp, int side) =>
+    // No synthetic true level: its origin must be an existing strict, fresh pivot.
+    for v in a.levels
+        if v.t == stamp and v.p == price and v.side == side
+            v.genuine := true
+    true
+
+method updateStructure(Asset a, int t, float o, float h, float l, float c) =>
+    if not na(t) and (na(a.last15) or t > a.last15)
+        // New confirmed pivot: middle wick strictly exceeds both neighbors.
+        bool pivotH = not na(a.h2) and a.h1 > a.h2 and a.h1 > h
+        bool pivotL = not na(a.l2) and a.l1 < a.l2 and a.l1 < l
+        a.prune(h,l,t)
+        if pivotH
+            array.push(a.levels,Level.new(a.h1,a.t1,1,false))
+        if pivotL
+            array.push(a.levels,Level.new(a.l1,a.t1,-1,false))
+        // MSS is contact of the ACTIVE, previously BOS-confirmed retracement.
+        // The structural trend itself changes on body close, as in the prior engine.
+        bool bearTouch = a.trend == 1 and not na(a.active) and l <= a.active
+        bool bullTouch = a.trend == -1 and not na(a.active) and h >= a.active
+        if (bearTouch or bullTouch) and not a.mssUsed
+            a.promote(a.impulse,a.impulseT,bearTouch ? 1 : -1)
+            a.mssUsed := true
+        bool shiftDown = bearTouch and c < a.active
+        bool shiftUp = bullTouch and c > a.active
+        bool downWick = not na(a.l1) and l < a.l1
+        bool upWick = not na(a.h1) and h > a.h1
+        bool downBody = (not na(a.c1) and c < math.min(a.o1,a.c1)) or (not na(a.c2) and c < math.min(a.o2,a.c2))
+        bool upBody = (not na(a.c1) and c > math.max(a.o1,a.c1)) or (not na(a.c2) and c > math.max(a.o2,a.c2))
+        if shiftDown or shiftUp
+            a.trend := shiftDown ? -1 : 1
+            a.impulse := shiftDown ? l : h
+            a.impulseT := t
+            a.active := na
+            a.mssUsed := false
+            a.ret := na
+            a.retT := na
+            a.retPivot := false
+            a.wickOK := false
+            a.bodyOK := false
+        else if a.trend == 0
+            // Bootstrap only. Raw pivots do not generate genuine MSS liquidity.
+            bool seedUp = not na(a.lastRawH) and h > a.lastRawH
+            bool seedDn = not na(a.lastRawL) and l < a.lastRawL
+            if seedUp != seedDn
+                a.trend := seedUp ? 1 : -1
+                a.impulse := seedUp ? h : l
+                a.impulseT := t
+        else
+            bool up = a.trend == 1
+            bool bos = up ? h > a.impulse : l < a.impulse
+            // The right neighbor of a pivot can be the BOS bar itself.
+            if not na(a.retT) and a.retT == a.t1 and (up ? pivotL : pivotH)
+                a.retPivot := true
+            if bos
+                // Only the already completed retracement counts; an outside
+                // BOS candle has unknown intrabar order at M15 resolution.
+                if a.wickOK and a.bodyOK and a.retPivot and not na(a.ret)
+                    a.active := a.ret
+                    a.mssUsed := false
+                a.impulse := up ? h : l
+                a.impulseT := t
+                a.ret := na
+                a.retT := na
+                a.retPivot := false
+                a.wickOK := false
+                a.bodyOK := false
+            else
+                float r = up ? l : h
+                if na(a.ret) or (up ? r < a.ret : r > a.ret)
+                    a.ret := r
+                    a.retT := t
+                    a.retPivot := false
+                a.wickOK := a.wickOK or (up ? downWick : upWick)
+                a.bodyOK := a.bodyOK or (up ? downBody : upBody)
+        if pivotH
+            a.lastRawH := a.h1
+        if pivotL
+            a.lastRawL := a.l1
+        a.o2 := a.o1
+        a.h2 := a.h1
+        a.l2 := a.l1
+        a.c2 := a.c1
+        a.t1 := t
+        a.o1 := o
+        a.h1 := h
+        a.l1 := l
+        a.c1 := c
+        a.last15 := t
+        if na(a.price)
+            a.price := c
+    true
+
+method nearest(Asset a, int side) =>
+    Level best = na
+    for v in a.levels
+        bool correctSide = not na(a.price) and (side == 1 ? v.p > a.price : v.p < a.price)
+        if v.genuine and v.side == side and correctSide
+            if na(best)
+                best := v
+            else if (side == 1 ? v.p < best.p : v.p > best.p) or (v.p == best.p and v.t > best.t)
+                best := v
+    best
+
+method twin(Asset a, Level lead, int side) =>
+    Level best = na
+    for v in a.levels
+        bool correctSide = not na(a.price) and (side == 1 ? v.p > a.price : v.p < a.price)
+        if v.side == side and correctSide and math.abs(v.t-lead.t) <= matchMinutes*60000
+            // Prefer the most pronounced same-side swing, then closest time.
+            if na(best)
+                best := v
+            else if (side == 1 ? v.p > best.p : v.p < best.p) or (v.p == best.p and math.abs(v.t-lead.t) < math.abs(best.t-lead.t))
+                best := v
+    best
+
+method retire(Asset a, float price, int stamp, int side) =>
+    int n = array.size(a.levels)
+    if n > 0
+        for j = n-1 to 0
+            Level v = array.get(a.levels,j)
+            if v.side == side and v.t == stamp and v.p == price
+                array.remove(a.levels,j)
+    true
+
+method arm(PairSide p, Asset a, Asset b, int now) =>
+    if not p.armed
+        Level la = a.nearest(p.side)
+        Level lb = b.nearest(p.side)
+        if not na(la) or not na(lb)
+            bool aLeads = not na(la) and (na(lb) or la.t >= lb.t)
+            Level leader = aLeads ? la : lb
+            Level follower = aLeads ? b.twin(leader,p.side) : a.twin(leader,p.side)
+            // Do not mark a random candle if a confirmed fresh twin is absent.
+            if not na(follower)
+                p.pa := aLeads ? leader.p : follower.p
+                p.ta := aLeads ? leader.t : follower.t
+                p.pb := aLeads ? follower.p : leader.p
+                p.tb := aLeads ? follower.t : leader.t
+                p.leader := aLeads ? 0 : 1
+                p.armed := true
+                p.armedT := now
+    true
+
+// M1 payload includes the last completed native M15 candle. Nested request
+// inherits the requested symbol, not the host chart symbol.
+f_payload() =>
+    [t15,o15,h15,l15,c15] = request.security(syminfo.tickerid,"15",[time[1],open[1],high[1],low[1],close[1]],gaps=barmerge.gaps_off,lookahead=barmerge.lookahead_on,ignore_invalid_symbol=true)
+    [time,high,low,close,t15,o15,h15,l15,c15]
+
+type Feed
+    array<int> mt
+    array<float> mh
+    array<float> ml
+    array<float> mc
+    array<int> ht
+    array<float> ho
+    array<float> hh
+    array<float> hl
+    array<float> hc
+
+// All pairs advance in the same minute order, independent of display timeframe.
+f_step(int stepTime) =>
+    for i = 0 to 5
+        Asset a = array.get(assets,2*i)
+        Asset b = array.get(assets,2*i+1)
+        for sideIndex = 0 to 1
+            PairSide p = array.get(pairs,2*i+sideIndex)
+            bool aNow = a.liveT == stepTime and not na(a.liveH) and not na(a.liveL)
+            bool bNow = b.liveT == stepTime and not na(b.liveH) and not na(b.liveL)
+            if aNow and bNow
+                p.arm(a,b,stepTime)
+            bool hitA = p.armed and aNow and (p.side == 1 ? a.liveH >= p.pa : a.liveL <= p.pa)
+            bool hitB = p.armed and bNow and (p.side == 1 ? b.liveH >= p.pb : b.liveL <= p.pb)
+            if hitA or hitB
+                // Exactly one retained event across both sides of this family.
+                for j = 0 to 1
+                    PairSide old = array.get(pairs,2*i+j)
+                    old.oldEnd := na
+                p.oldPa := p.pa
+                p.oldPb := p.pb
+                p.oldTa := p.ta
+                p.oldTb := p.tb
+                p.oldEnd := stepTime
+                p.oldHitA := hitA
+                p.oldHitB := hitB
+                string sa = array.get(symbols,2*i)
+                string sb = array.get(symbols,2*i+1)
+                string side = p.side == 1 ? "BSL" : "SSL"
+                string status = hitA and hitB ? "BOTH" : hitA ? (bNow ? "A_ONLY" : "A_PEER_UNKNOWN") : (aNow ? "B_ONLY" : "B_PEER_UNKNOWN")
+                string et = str.format_time(p.oldEnd,"yyyy-MM-dd HH:mm:ss","America/New_York")
+                string eventId = sa+"|"+sb+"|"+side+"|"+str.tostring(p.ta)+"|"+str.tostring(p.tb)
+                string msg = '{"event":"M15_MSS_LIQUIDITY_SWEEP","event_id":"'+eventId+'","main":"'+sa+'","follower":"'+sb+'","side":"'+side+'","status":"'+status+'","event_time":'+str.tostring(p.oldEnd)+',"time_et":"'+et+'","main_level":'+str.tostring(p.pa)+',"follower_level":'+str.tostring(p.pb)+'}'
+                if alertsEnabled and barstate.isrealtime and not higherChart
+                    alert(msg,alert.freq_all)
+                // Retire both members of this matched pair: prevents re-alerting
+                // the already monitored twin as a new event immediately afterward.
+                a.retire(p.pa,p.ta,p.side)
+                b.retire(p.pb,p.tb,p.side)
+                p.armed := false
+    // Remove all physically touched candidates, even if they were never displayed.
+    for [i,sym] in symbols
+        Asset a = array.get(assets,i)
+        if a.liveT == stepTime and not na(a.liveH) and not na(a.liveL)
+            a.prune(a.liveH,a.liveL,stepTime)
+            // Use the latest observed market close for the following selection.
+            if not na(a.liveC)
+                a.price := a.liveC
+    for i = 0 to 5
+        Asset a = array.get(assets,2*i)
+        Asset b = array.get(assets,2*i+1)
+        for sideIndex = 0 to 1
+            PairSide p = array.get(pairs,2*i+sideIndex)
+            if a.liveT == stepTime and b.liveT == stepTime
+                p.arm(a,b,stepTime)
+            if not na(p.oldEnd) and (stepTime+60000)-p.oldEnd >= dayMs
+                p.oldEnd := na
+
+    true
+
+// On higher chart intervals, replay all AVAILABLE M1 intrabars in chronological
+// order. No single-intrabar downsampling. Refresh the latest minute on live ticks.
+// Historical coverage depends on TradingView's plan and host session.
+varip int lastStep = na
+if enabled
+    array<Feed> feeds = array.new<Feed>()
+    int firstMinute = na
+    int finalMinute = na
+    for [i,sym] in symbols
+        Feed f = na
+        if higherChart
+            [mt,mh,ml,mc,ht,ho,hh,hl,hc] = request.security_lower_tf(sym,"1",f_payload(),ignore_invalid_symbol=true)
+            f := Feed.new(mt,mh,ml,mc,ht,ho,hh,hl,hc)
+        else
+            [mt,mh,ml,mc,ht,ho,hh,hl,hc] = request.security(sym,"1",f_payload(),gaps=barmerge.gaps_on,lookahead=barmerge.lookahead_off,ignore_invalid_symbol=true)
+            f := Feed.new(array.from(mt),array.from(mh),array.from(ml),array.from(mc),array.from(ht),array.from(ho),array.from(hh),array.from(hl),array.from(hc))
+        array.push(feeds,f)
+        if not na(f.mt) and array.size(f.mt)>0
+            int tFirst = array.first(f.mt)
+            int tLast = array.last(f.mt)
+            if not na(tFirst) and not na(tLast)
+                firstMinute := na(firstMinute) ? tFirst : math.min(firstMinute,tFirst)
+                finalMinute := na(finalMinute) ? tLast : math.max(finalMinute,tLast)
+    if not na(firstMinute) and not na(finalMinute)
+        int fromMinute = na(lastStep) ? firstMinute : math.max(firstMinute,lastStep)
+        // Retain lastStep to refresh its developing high/low on each live tick.
+        if fromMinute <= finalMinute
+            for stepTime = fromMinute to finalMinute by 60000
+                for i = 0 to 11
+                    Feed f = array.get(feeds,i)
+                    Asset a = array.get(assets,i)
+                    int k = na(f.mt) or array.size(f.mt)==0 ? -1 : array.binary_search(f.mt,stepTime)
+                    if k >= 0
+                        a.updateStructure(array.get(f.ht,k),array.get(f.ho,k),array.get(f.hh,k),array.get(f.hl,k),array.get(f.hc,k))
+                        a.liveT := array.get(f.mt,k)
+                        a.liveH := array.get(f.mh,k)
+                        a.liveL := array.get(f.ml,k)
+                        a.liveC := array.get(f.mc,k)
+                    else
+                        a.liveT := na
+                        a.liveH := na
+                        a.liveL := na
+                        a.liveC := na
+                f_step(stepTime)
+            lastStep := finalMinute
+
+// Drawing objects cannot be varip. Rebuild at the last bar on every execution
+// from persistent state so realtime rollback cannot duplicate or lose lines.
+var array<line> drawings = array.new<line>()
+var table notice = table.new(position.top_right,1,1)
+if barstate.islast
+    while array.size(drawings)>0
+        line.delete(array.pop(drawings))
+    int idx = array.indexof(symbols,syminfo.tickerid)
+    if not enabled
+        table.cell(notice,0,0,"Use a standard time-based chart, M1 or higher",text_color=color.white,bgcolor=color.red)
+    else if idx < 0
+        table.cell(notice,0,0,"Scanner active | chart not in configured pairs",text_color=color.white,bgcolor=color.gray)
+    else
+        table.cell(notice,0,0,"M15 MSS | "+(higherChart ? "Display | " : "Live scanner | ")+array.get(symbols,idx),text_color=color.white,bgcolor=color.new(color.black,30))
+        int base = idx-idx%2
+        bool mainChart = idx%2==0
+        for j = 0 to 1
+            PairSide p = array.get(pairs,base+j)
+            if p.armed
+                float level = mainChart ? p.pa : p.pb
+                int start = mainChart ? p.ta : p.tb
+                array.push(drawings,line.new(start,level,start+60000,level,xloc=xloc.bar_time,extend=extend.right,color=yellow,width=rayWidth,force_overlay=true))
+            if not na(p.oldEnd) and (mainChart ? p.oldHitA : p.oldHitB)
+                float level = mainChart ? p.oldPa : p.oldPb
+                int start = mainChart ? p.oldTa : p.oldTb
+                array.push(drawings,line.new(start,level,p.oldEnd,level,xloc=xloc.bar_time,extend=extend.none,color=yellow,width=rayWidth,force_overlay=true))

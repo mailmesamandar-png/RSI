@@ -513,24 +513,24 @@ def handle_telegram_update(data: dict) -> None:
         category = command if command in ("/start", "/ping", "/status", "/help") else "other"
         LOG.info("Telegram command=%s authorized=%s", category, authorized)
 
-        if command == "/start" and hmac.compare_digest(arg, config.pairing_code):
+        if command == "/start":
             if not authorized:
-                count = conn.execute("SELECT COUNT(*) FROM authorized_chats").fetchone()[0]
-                if count >= 7:
-                    body = "All seven authorized user slots are occupied. Contact the bot administrator."
-                else:
-                    conn.execute(
-                        "INSERT INTO authorized_chats(chat_id,paired_at) VALUES(?,?)",
-                        (chat_id, int(time.time())),
-                    )
-                    authorized = True
-                    body = "Connected. You are an authorized user.\\n" + current_status()
-                    LOG.info("Telegram pairing accepted; authorized_users=%d", count + 1)
-            else:
-                body = "Already connected.\\n" + current_status()
+                conn.execute(
+                    "INSERT OR IGNORE INTO authorized_chats(chat_id,paired_at) VALUES(?,?)",
+                    (chat_id, int(time.time())),
+                )
+                authorized = True
+                LOG.info("New public subscriber registered")
+            body = "Subscribed to RSI Signaller alerts. Send /stop to unsubscribe.\\n" + current_status()
+        elif command == "/stop":
+            conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM outbox WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM scanner_setups WHERE chat_id=?", (chat_id,))
+            body = "Unsubscribed. Send /start whenever you want signals again."
         elif not authorized:
-            body = ("This Telegram chat is not paired. Send your private "
-                    "pairing command: /start YOUR_PRIVATE_CODE")
+            body = "Send /start to subscribe to free RSI alerts."
+        elif command == "/help":
+            body = "RSI Signaller commands: /start subscribe, /stop unsubscribe, /status latest signal, /history Excel history."
         elif command == "/history" or text.strip() == HISTORY_BUTTON:
             enqueue(conn, f"history:{update_id}", chat_id, str(message_id))
             conn.commit()
@@ -678,6 +678,15 @@ async def delivery_worker() -> None:
                                     conn.commit()
                                 continue
 
+                        # Never deliver queued alerts after a subscriber opts out.
+                        if not is_status:
+                            with closing(db_connect()) as conn:
+                                active = is_authorized(conn, row["chat_id"])
+                            if not active:
+                                with closing(db_connect()) as conn:
+                                    conn.execute("DELETE FROM outbox WHERE id=?", (task_id,))
+                                    conn.commit()
+                                continue
                         payload = {"chat_id": row["chat_id"], "text": row["body"]}
                         if is_status:
                             with closing(db_connect()) as conn:

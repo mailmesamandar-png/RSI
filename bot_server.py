@@ -1,11 +1,13 @@
-"""M15 MSS Hidden Liquidity SMT: TradingView sweep events to Telegram. No trade execution."""
+"""TradingView RSI touch and legacy SMT alerts to Telegram. No trade execution."""
 from __future__ import annotations
 
 import asyncio
 import hmac
+import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager, closing
@@ -25,8 +27,9 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 PAIRS = ("XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY")
 NEW_YORK_TZ = ZoneInfo("America/New_York")
-STATUS_BUTTON = "📊 SMT Status"
-AUDIT_BUTTON = "📋 SMT Event Audit"
+STATUS_BUTTON = "📊 RSI Status"
+AUDIT_BUTTON = "📋 RSI Event Audit"
+BOT_USERNAME = "rsi_signaller_bot"
 SIGNAL_RETENTION_MS = 24 * 60 * 60 * 1000
 STATUS_KEYBOARD = {
     "keyboard": [[{"text": STATUS_BUTTON}], [{"text": AUDIT_BUTTON}]],
@@ -75,7 +78,7 @@ def env_required(name: str, min_len: int) -> str:
 
 class Config:
     def __init__(self) -> None:
-        self.telegram_token = env_required("TELEGRAM_BOT_TOKEN", 16)
+        self.telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.telegram_webhook_secret = env_required("TELEGRAM_WEBHOOK_SECRET", 16)
         self.tradingview_webhook_secret = env_required("TRADINGVIEW_WEBHOOK_SECRET", 24)
         self.pairing_code = env_required("PAIRING_CODE", 16)
@@ -84,6 +87,7 @@ class Config:
 
 
 config: Config | None = None
+telegram_ready = False
 
 
 def db_connect() -> sqlite3.Connection:
@@ -126,6 +130,12 @@ def initialize_db() -> None:
                 body TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS smt_event_time_idx ON smt_events(event_time);
+            CREATE TABLE IF NOT EXISTS rsi_touch_events_v3 (
+                event_id TEXT PRIMARY KEY,
+                event_time INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS rsi_touch_time_idx ON rsi_touch_events_v3(event_time);
             """
         )
         # Retire pending old-model events; keep delivered messages and pairing records.
@@ -199,17 +209,63 @@ def accept_sweep(item: SweepEvent) -> bool:
     return bool(inserted)
 
 
+RSI_TEXT_PATTERN = re.compile(
+    r"(?P<ticker>[A-Za-z0-9_.!:/&+\-]{1,90}),\s*"
+    r"(?P<tf>1|2|3|4|5|15|60),\s*"
+    r"(?P<event>RSI 70 OVERBOUGHT|RSI 30 OVERSOLD),\s*"
+    r"(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,3})?) ET"
+)
+
+
+def parse_rsi_alert(raw: str) -> tuple[str, int, str]:
+    match = RSI_TEXT_PATTERN.fullmatch(raw.strip())
+    if match is None:
+        raise ValueError("Invalid RSI touch alert")
+    timestamp = datetime.fromisoformat(match["time"])
+    now = int(time.time() * 1000)
+    # Resolve the fall-back hour with the live window; reject nonexistent times.
+    possible = []
+    for fold in (0, 1):
+        candidate = timestamp.replace(tzinfo=NEW_YORK_TZ, fold=fold)
+        if candidate.astimezone(timezone.utc).astimezone(NEW_YORK_TZ).replace(tzinfo=None) == timestamp:
+            possible.append(int(candidate.timestamp() * 1000))
+    valid = [ms for ms in possible if now - SIGNAL_RETENTION_MS < ms <= now + 120000]
+    if not valid:
+        raise ValueError("RSI timestamp outside live window")
+    event_time = min(valid, key=lambda ms: abs(ms - now))
+    body = f'{match["ticker"]}, {match["tf"]}, {match["event"]}, {match["time"]} ET'
+    event_id = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return event_id, event_time, body
+
+
+def accept_rsi_alert(raw: str) -> bool:
+    event_id, event_time, body = parse_rsi_alert(raw)
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO rsi_touch_events_v3(event_id,event_time,body) VALUES(?,?,?)",
+            (event_id, event_time, body),
+        ).rowcount
+        if inserted:
+            for chat_id in authorized_chats(conn):
+                enqueue(conn, f"rsi3:{event_time}:{event_id}:{chat_id}", chat_id, body)
+        conn.commit()
+    if inserted:
+        LOG.info("RSI touch accepted")
+    return bool(inserted)
+
+
 def signal_audit() -> str:
     cutoff = int(time.time() * 1000) - SIGNAL_RETENTION_MS
     with closing(db_connect()) as conn:
-        rows = conn.execute("SELECT body FROM smt_events WHERE event_time >= ? ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
-    return "\n\n".join(row["body"] for row in rows) if rows else "No M15 liquidity sweeps in the last 24h."
+        rows = conn.execute("SELECT body FROM rsi_touch_events_v3 WHERE event_time >= ? ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
+    return "\n\n".join(row["body"] for row in rows) if rows else "No RSI touch alerts in the last 24h."
 
 
 def current_status() -> str:
     with closing(db_connect()) as conn:
-        row = conn.execute("SELECT body FROM smt_events ORDER BY event_time DESC LIMIT 1").fetchone()
-    return "M15 MSS Hidden Liquidity SMT\nLast received event:\n" + (row["body"] if row else "None yet. Enable the new TradingView alert.")
+        row = conn.execute("SELECT body FROM rsi_touch_events_v3 ORDER BY event_time DESC LIMIT 1").fetchone()
+    return "RSI Signaller\nLast received event:\n" + (row["body"] if row else "None yet. Enable the new TradingView alert.")
 
 
 def handle_telegram_update(data: dict) -> None:
@@ -260,7 +316,7 @@ def handle_telegram_update(data: dict) -> None:
         elif command == "/audit" or text.strip() in (AUDIT_BUTTON, "📋 RSI Event Audit", "📋 ADX Event Audit"):
             body = signal_audit()
         elif command == "/scan" or text.strip() == "🔎 Scan Last 24h":
-            body = "Historical scanning is unavailable. Use the SMT Event Audit for recent received signals."
+            body = "Historical scanning is unavailable. Use the RSI Event Audit for recent received signals."
         else:
             # The Current Status button and /status preserve existing behavior.
             body = current_status()
@@ -290,7 +346,7 @@ async def delivery_worker() -> None:
                         ("delete:", "delete_request:", "delete_replay:")
                     )
                     is_status = task_id.startswith("status:")
-                    is_signal = task_id.startswith("smt:")
+                    is_signal = task_id.startswith(("smt:", "rsi3:"))
                     try:
                         if is_delete:
                             response = await client.post(
@@ -387,28 +443,69 @@ async def delivery_worker() -> None:
                 await asyncio.sleep(5)
 
 
+async def configure_telegram() -> bool:
+    """Do not change a different bot's webhook if a wrong token is entered."""
+    assert config is not None
+    if len(config.telegram_token) < 16:
+        LOG.warning("TELEGRAM_BOT_TOKEN not configured; delivery disabled")
+        return False
+    base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    if not base.startswith("https://"):
+        LOG.warning("PUBLIC_BASE_URL missing or invalid; delivery disabled")
+        return False
+    endpoint = f"https://api.telegram.org/bot{config.telegram_token}"
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            identity = await client.get(endpoint + "/getMe")
+            identity.raise_for_status()
+            user = identity.json()
+            if not user.get("ok") or user.get("result", {}).get("username", "").lower() != BOT_USERNAME:
+                LOG.error("Telegram token does not belong to the configured bot; delivery disabled")
+                return False
+            registration = await client.post(endpoint + "/setWebhook", json={
+                "url": base + "/telegram",
+                "secret_token": config.telegram_webhook_secret,
+                "allowed_updates": ["message"],
+                "drop_pending_updates": False,
+            })
+            registration.raise_for_status()
+            if not registration.json().get("ok"):
+                LOG.error("Telegram webhook registration rejected")
+                return False
+            LOG.info("Telegram identity verified and webhook registered")
+            return True
+    except Exception as ex:
+        LOG.warning("Telegram setup failed (%s); delivery disabled", type(ex).__name__)
+        return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global config
+    global config, telegram_ready
     config = Config()
     initialize_db()
-    worker = asyncio.create_task(delivery_worker())
+    telegram_ready = await configure_telegram()
+    worker = asyncio.create_task(delivery_worker()) if telegram_ready else None
     try:
         yield
     finally:
-        worker.cancel()
-        try:
-            await worker
-        except asyncio.CancelledError:
-            pass
+        if worker is not None:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+        telegram_ready = False
 
 
-app = FastAPI(title="M15 MSS Hidden Liquidity SMT", docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title="RSI Signaller", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "model": "M15_MSS_HIDDEN_LIQUIDITY_SMT"}
+    with closing(db_connect()) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM authorized_chats").fetchone()[0]
+    return {"ok": True, "model": "RSI_TOUCH_V3", "telegram_ready": telegram_ready, "paired_chats": count}
 
 
 @app.post("/tradingview/{secret}")
@@ -418,8 +515,17 @@ async def tradingview_webhook(secret: str, request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     if int(request.headers.get("content-length", "0")) > 8000:
         raise HTTPException(status_code=413, detail="Payload too large")
+    if not telegram_ready:
+        raise HTTPException(status_code=503, detail="Telegram delivery is not configured")
     try:
-        payload = await request.json()
+        raw = await request.body()
+        if len(raw) > 8000:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        if not raw.lstrip().startswith(b"{"):
+            return {"ok": True, "accepted": accept_rsi_alert(raw.decode("utf-8"))}
+        payload = json.loads(raw)
+        if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+            return {"ok": True, "accepted": accept_rsi_alert(payload["message"])}
         if not isinstance(payload, dict):
             raise ValueError("Expected JSON object")
         if payload.get("version") in (3, 4):
@@ -427,8 +533,8 @@ async def tradingview_webhook(secret: str, request: Request):
         item = SweepEvent.model_validate(payload)
         return {"ok": True, "accepted": accept_sweep(item)}
     except (ValidationError, ValueError) as ex:
-        LOG.warning("TradingView SMT payload rejected: %s", type(ex).__name__)
-        raise HTTPException(status_code=422, detail="Invalid sweep event") from ex
+        LOG.warning("TradingView alert rejected: %s", type(ex).__name__)
+        raise HTTPException(status_code=422, detail="Invalid TradingView alert") from ex
 
 
 @app.post("/telegram")
@@ -439,6 +545,8 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
     if int(request.headers.get("content-length", "0")) > 8000:
         raise HTTPException(status_code=413, detail="Payload too large")
+    if not telegram_ready:
+        raise HTTPException(status_code=503, detail="Telegram delivery is not configured")
     content = await request.json()
     if isinstance(content, dict):
         handle_telegram_update(content)

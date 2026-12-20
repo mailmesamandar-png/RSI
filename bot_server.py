@@ -36,7 +36,7 @@ HISTORY_BUTTON = "📥 Excel History"
 BOT_USERNAME = "rsi_signaller_bot"
 SIGNAL_RETENTION_MS = 24 * 60 * 60 * 1000
 STATUS_KEYBOARD = {
-    "keyboard": [[{"text": STATUS_BUTTON}], [{"text": AUDIT_BUTTON}], [{"text": HISTORY_BUTTON}]],
+    "keyboard": [[{"text": HISTORY_BUTTON}]],
     "resize_keyboard": True,
     "one_time_keyboard": False,
     "is_persistent": True,
@@ -178,6 +178,12 @@ def initialize_db() -> None:
                 "INSERT OR IGNORE INTO authorized_chats(chat_id,paired_at) VALUES(?,?)",
                 (int(old_owner["value"]), int(time.time())),
             )
+        # Refresh the persistent Telegram keyboard for existing chats once.
+        for chat_id in authorized_chats(conn):
+            key = f"history_only_menu:{chat_id}"
+            if not conn.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone():
+                enqueue(conn, f"status:history-only-menu:{chat_id}", chat_id,
+                        "📥 Excel History — complete saved signal history.")
         conn.commit()
 
 
@@ -556,7 +562,7 @@ async def deliver_special(client: httpx.AsyncClient, endpoint: str, row: sqlite3
         content = await asyncio.to_thread(excel_history,chat_id)
         filename = f"RSI_History_{datetime.now(NEW_YORK_TZ):%Y-%m-%d}.xlsx"
         response = await client.post(endpoint+"/sendDocument",
-                                     data={"chat_id":str(chat_id)},
+                                     data={"chat_id":str(chat_id),"reply_markup":json.dumps(STATUS_KEYBOARD)},
                                      files={"document":(filename,content,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
                                      timeout=120)
     else:
@@ -691,6 +697,9 @@ async def delivery_worker() -> None:
                         with closing(db_connect()) as conn:
                             conn.execute("BEGIN IMMEDIATE")
                             if is_status:
+                                if task_id.startswith("status:history-only-menu:"):
+                                    conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
+                                                 (f"history_only_menu:{row['chat_id']}", "1"))
                                 key = "last_status_message:" + str(row["chat_id"])
                                 old = conn.execute(
                                     "SELECT value FROM settings WHERE key=?", (key,)

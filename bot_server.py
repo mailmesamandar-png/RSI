@@ -10,8 +10,9 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -78,7 +79,7 @@ def env_required(name: str, min_len: int) -> str:
 
 class Config:
     def __init__(self) -> None:
-        self.telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("token", "")).strip()
         self.telegram_webhook_secret = env_required("TELEGRAM_WEBHOOK_SECRET", 16)
         self.tradingview_webhook_secret = env_required("TRADINGVIEW_WEBHOOK_SECRET", 24)
         self.pairing_code = env_required("PAIRING_CODE", 16)
@@ -238,8 +239,7 @@ def parse_rsi_alert(raw: str) -> tuple[str, int, str]:
     return event_id, event_time, body
 
 
-def accept_rsi_alert(raw: str) -> bool:
-    event_id, event_time, body = parse_rsi_alert(raw)
+def record_rsi_event(event_id: str, event_time: int, body: str) -> bool:
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         inserted = conn.execute(
@@ -251,15 +251,67 @@ def accept_rsi_alert(raw: str) -> bool:
                 enqueue(conn, f"rsi3:{event_time}:{event_id}:{chat_id}", chat_id, body)
         conn.commit()
     if inserted:
-        LOG.info("RSI touch accepted")
+        LOG.info("RSI alert accepted")
     return bool(inserted)
+
+
+SCANNER_SYMBOLS = {"EURUSD", "USDJPY", "EURJPY", "USDCAD", "EURGBP", "XAUUSD"}
+SCANNER_TEXT_PATTERN = re.compile(
+    r"(?P<symbol>[A-Z]{6}),\s*(?P<side>BUY|SELL),\s*(?P<time>(?:[01]\d|2[0-3]):[0-5]\d) ET"
+)
+
+
+class TurtleSoupEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    timezone: Literal["ET"]
+    timestamp: int = Field(gt=1500000000000)
+    event_id: str = Field(min_length=10, max_length=120)
+
+    def parsed(self) -> tuple[str, int, str]:
+        now = int(time.time_ns() / 1_000_000)
+        if self.symbol not in SCANNER_SYMBOLS:
+            raise ValueError("Unknown scanner instrument")
+        if not now - SIGNAL_RETENTION_MS < self.timestamp <= now + 120000:
+            raise ValueError("Scanner timestamp outside live window")
+        dt = datetime.fromtimestamp(self.timestamp / 1000, tz=timezone.utc).astimezone(NEW_YORK_TZ)
+        if dt.strftime("%H:%M") != self.time:
+            raise ValueError("Inconsistent scanner Eastern timestamp")
+        parts = self.event_id.split(":")
+        if len(parts) != 3 or parts[0] != self.symbol or parts[1] != str(self.timestamp) or not parts[2].isdigit():
+            raise ValueError("Invalid scanner event identity")
+        event_id = hashlib.sha256(("turtle-soup:" + self.event_id).encode("utf-8")).hexdigest()
+        body = f"{self.symbol}, {self.side}, {self.time} ET"
+        return event_id, self.timestamp, body
+
+
+def accept_rsi_alert(raw: str) -> bool:
+    match = SCANNER_TEXT_PATTERN.fullmatch(raw.strip())
+    if match is None:
+        return record_rsi_event(*parse_rsi_alert(raw))
+    if match["symbol"] not in SCANNER_SYMBOLS:
+        raise ValueError("Unknown scanner instrument")
+    # Text mode deliberately has no event ID and includes only HH:mm.
+    # Assign a fresh delivery ID for each received alert so that legitimate
+    # repeated signals within one minute are preserved. JSON mode is the
+    # recommended interface for retry-safe deduplication.
+    now = datetime.now(NEW_YORK_TZ)
+    minute = datetime.strptime(match["time"], "%H:%M")
+    dt = now.replace(hour=minute.hour, minute=minute.minute, second=0, microsecond=0)
+    if dt > now + timedelta(minutes=2):
+        dt -= timedelta(days=1)
+    event_time = int(dt.timestamp() * 1000)
+    body = f'{match["symbol"]}, {match["side"]}, {match["time"]} ET'
+    return record_rsi_event(uuid.uuid4().hex, event_time, body)
 
 
 def signal_audit() -> str:
     cutoff = int(time.time() * 1000) - SIGNAL_RETENTION_MS
     with closing(db_connect()) as conn:
         rows = conn.execute("SELECT body FROM rsi_touch_events_v3 WHERE event_time >= ? ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
-    return "\n\n".join(row["body"] for row in rows) if rows else "No RSI touch alerts in the last 24h."
+    return "\n\n".join(row["body"] for row in rows) if rows else "No RSI alerts in the last 24h."
 
 
 def current_status() -> str:
@@ -526,6 +578,9 @@ async def tradingview_webhook(secret: str, request: Request):
         payload = json.loads(raw)
         if isinstance(payload, dict) and isinstance(payload.get("message"), str):
             return {"ok": True, "accepted": accept_rsi_alert(payload["message"])}
+        if isinstance(payload, dict) and "symbol" in payload and "side" in payload:
+            event = TurtleSoupEvent.model_validate(payload)
+            return {"ok": True, "accepted": record_rsi_event(*event.parsed())}
         if not isinstance(payload, dict):
             raise ValueError("Expected JSON object")
         if payload.get("version") in (3, 4):

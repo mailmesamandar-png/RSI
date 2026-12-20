@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ import uuid
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from openpyxl import Workbook
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -30,10 +32,11 @@ PAIRS = ("XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY")
 NEW_YORK_TZ = ZoneInfo("America/New_York")
 STATUS_BUTTON = "📊 RSI Status"
 AUDIT_BUTTON = "📋 RSI Event Audit"
+HISTORY_BUTTON = "📥 Excel History"
 BOT_USERNAME = "rsi_signaller_bot"
 SIGNAL_RETENTION_MS = 24 * 60 * 60 * 1000
 STATUS_KEYBOARD = {
-    "keyboard": [[{"text": STATUS_BUTTON}], [{"text": AUDIT_BUTTON}]],
+    "keyboard": [[{"text": STATUS_BUTTON}], [{"text": AUDIT_BUTTON}], [{"text": HISTORY_BUTTON}]],
     "resize_keyboard": True,
     "one_time_keyboard": False,
     "is_persistent": True,
@@ -137,6 +140,31 @@ def initialize_db() -> None:
                 body TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS rsi_touch_time_idx ON rsi_touch_events_v3(event_time);
+            CREATE TABLE IF NOT EXISTS scanner_events (
+                event_id TEXT PRIMARY KEY,
+                event_time INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                kind TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS scanner_time_idx ON scanner_events(event_time);
+            CREATE TABLE IF NOT EXISTS scanner_setups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                event_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                event_time INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending',
+                message_id INTEGER,
+                selected_at INTEGER,
+                reversal_event_id TEXT,
+                reversal_time INTEGER,
+                reversal_message_id INTEGER,
+                UNIQUE(chat_id,event_id)
+            );
+            CREATE INDEX IF NOT EXISTS scanner_wait_idx ON scanner_setups(state,symbol,side,selected_at);
+
             """
         )
         # Retire pending old-model events; keep delivered messages and pairing records.
@@ -269,6 +297,7 @@ class TurtleSoupEvent(BaseModel):
     timezone: Literal["ET"]
     timestamp: int = Field(gt=1500000000000)
     event_id: str = Field(min_length=10, max_length=120)
+    kind: Literal["setup", "touch"] = "setup"
 
     def parsed(self) -> tuple[str, int, str]:
         now = int(time.time_ns() / 1_000_000)
@@ -285,6 +314,137 @@ class TurtleSoupEvent(BaseModel):
         event_id = hashlib.sha256(("turtle-soup:" + self.event_id).encode("utf-8")).hexdigest()
         body = f"{self.symbol}, {self.side}, {self.time} ET"
         return event_id, self.timestamp, body
+
+
+def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str, kind: str) -> bool:
+    """Persist all market events; route only setups and requested reversals."""
+    body = f"{symbol}, {side}"
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO scanner_events VALUES(?,?,?,?,?)",
+            (event_id, event_time, symbol, side, kind),
+        ).rowcount
+        if not inserted:
+            conn.commit()
+            return False
+        # A reversal is a later M1 touch in the opposite direction to the
+        # original continuation. Match each original post independently.
+        opposite = "SELL" if side == "BUY" else "BUY"
+        waits = conn.execute(
+            """SELECT id,chat_id FROM scanner_setups
+               WHERE state='waiting' AND symbol=? AND side=?
+                 AND selected_at < ? AND event_time < ?""",
+            (symbol, opposite, event_time, event_time),
+        ).fetchall()
+        for wait in waits:
+            setup_id = int(wait["id"])
+            conn.execute(
+                """UPDATE scanner_setups SET state='reversal_ready',
+                   reversal_event_id=?,reversal_time=? WHERE id=?""",
+                (event_id,event_time,setup_id),
+            )
+            enqueue(conn, f"tsreversal:{setup_id}", wait["chat_id"], body)
+        if kind == "setup":
+            # Keep legacy audit/status readable. Avoid re-posting a prior
+            # scanner event that was already logged before this upgrade.
+            legacy_body = f"{body}, {datetime.fromtimestamp(event_time/1000,timezone.utc).astimezone(NEW_YORK_TZ):%H:%M} ET"
+            new_legacy = conn.execute(
+                "INSERT OR IGNORE INTO rsi_touch_events_v3 VALUES(?,?,?)",
+                (event_id,event_time,legacy_body),
+            ).rowcount
+            if new_legacy:
+                for chat_id in authorized_chats(conn):
+                    cur = conn.execute(
+                        "INSERT INTO scanner_setups(chat_id,event_id,symbol,side,event_time) VALUES(?,?,?,?,?)",
+                        (chat_id,event_id,symbol,side,event_time),
+                    )
+                    enqueue(conn,f"tssetup:{cur.lastrowid}",chat_id,body)
+        conn.commit()
+    return True
+
+
+def setup_keyboard(setup_id: int, state: str) -> dict:
+    if state == "pending":
+        return {"inline_keyboard": [[
+            {"text":"Continuation", "callback_data":f"ts:C:{setup_id}"},
+            {"text":"Reversal", "callback_data":f"ts:R:{setup_id}"},
+        ]]}
+    if state == "waiting":
+        return {"inline_keyboard":[[{"text":"Waiting…","callback_data":f"ts:W:{setup_id}"}]]}
+    return {"inline_keyboard":[]}
+
+
+async def handle_callback(data: dict) -> None:
+    callback = data.get("callback_query") or {}
+    callback_id = callback.get("id")
+    message = callback.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    message_id = message.get("message_id")
+    action = re.fullmatch(r"ts:([CRW]):([0-9]+)", str(callback.get("data","")))
+    if not isinstance(callback_id,str) or not isinstance(chat_id,int) or not isinstance(message_id,int):
+        return
+    answer = "This signal is unavailable."
+    if action:
+        with closing(db_connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM scanner_setups WHERE id=? AND chat_id=? AND message_id=?",
+                               (int(action[2]),chat_id,message_id)).fetchone()
+            if row and is_authorized(conn,chat_id):
+                if row["state"] == "pending" and action[1] in ("C","R"):
+                    state = "accepted" if action[1]=="C" else "waiting"
+                    selected = time.time_ns()//1_000_000
+                    conn.execute("UPDATE scanner_setups SET state=?,selected_at=? WHERE id=?",
+                                 (state,selected,row["id"]))
+                    enqueue(conn,f"tsedit:{row['id']}:{state}",chat_id,"")
+                    answer = "Continuation accepted." if state=="accepted" else "Waiting for the next reversal signal."
+                else:
+                    answer = "Waiting for reversal." if row["state"]=="waiting" else "This signal is already closed."
+            conn.commit()
+    assert config is not None
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.post(f"https://api.telegram.org/bot{config.telegram_token}/answerCallbackQuery",
+                              json={"callback_query_id":callback_id,"text":answer})
+    except Exception:
+        LOG.warning("Callback acknowledgement failed")
+
+
+def excel_history(chat_id: int) -> bytes:
+    """All retained signal history, not a rolling 24-hour window."""
+    def et(ms):
+        return datetime.fromtimestamp(ms/1000, timezone.utc).astimezone(NEW_YORK_TZ).strftime("%Y-%m-%d %H:%M:%S %Z") if ms else ""
+    def safe(v):
+        return "'"+v if isinstance(v,str) and v[:1] in ("=","+","-","@") else v
+    wb = Workbook(write_only=True)
+    summary = wb.create_sheet("Summary")
+    summary.append(["Metric", "Count"])
+    with closing(db_connect()) as conn:
+        rows = conn.execute("SELECT state,count(*) AS n FROM scanner_setups WHERE chat_id=? GROUP BY state",(chat_id,)).fetchall()
+        summary.append(["Original signals",sum(r["n"] for r in rows)])
+        for row in rows: summary.append([row["state"],row["n"]])
+        legacy_count = conn.execute("SELECT count(*) FROM rsi_touch_events_v3 r WHERE NOT EXISTS(SELECT 1 FROM scanner_events s WHERE s.event_id=r.event_id)").fetchone()[0]
+        summary.append(["Legacy received events", legacy_count])
+        def sheets(name, columns, data):
+            sheet = wb.create_sheet(name)
+            sheet.append(columns)
+            index=0
+            for row in data:
+                if index and index%1_000_000==0:
+                    sheet=wb.create_sheet(f"{name} {index//1_000_000+1}")
+                    sheet.append(columns)
+                sheet.append([safe(v) for v in row])
+                index+=1
+        rows = conn.execute("SELECT * FROM scanner_setups WHERE chat_id=? ORDER BY event_time,id",(chat_id,))
+        sheets("Signals",["Setup ID","Ticker","Direction","Signal time ET","Status","Choice time ET","Reversal time ET","Original message ID","Reply message ID"],
+               ((r["id"],r["symbol"],r["side"],et(r["event_time"]),r["state"],et(r["selected_at"]),et(r["reversal_time"]),r["message_id"],r["reversal_message_id"]) for r in rows))
+        rows = conn.execute("SELECT * FROM rsi_touch_events_v3 r WHERE NOT EXISTS(SELECT 1 FROM scanner_events s WHERE s.event_id=r.event_id) ORDER BY event_time")
+        sheets("Legacy events",["Time ET","Original alert"],((et(r["event_time"]),r["body"]) for r in rows))
+        rows = conn.execute("SELECT event_time,symbol,side,kind FROM scanner_events ORDER BY event_time")
+        sheets("Market events",["Time ET","Ticker","Direction","Event type"],((et(r["event_time"]),r["symbol"],r["side"],r["kind"]) for r in rows))
+    stream=io.BytesIO()
+    wb.save(stream)
+    return stream.getvalue()
 
 
 def accept_rsi_alert(raw: str) -> bool:
@@ -304,7 +464,7 @@ def accept_rsi_alert(raw: str) -> bool:
         dt -= timedelta(days=1)
     event_time = int(dt.timestamp() * 1000)
     body = f'{match["symbol"]}, {match["side"]}, {match["time"]} ET'
-    return record_rsi_event(uuid.uuid4().hex, event_time, body)
+    return accept_scanner_event(uuid.uuid4().hex, event_time, match["symbol"], match["side"], "setup")
 
 
 def signal_audit() -> str:
@@ -365,6 +525,10 @@ def handle_telegram_update(data: dict) -> None:
         elif not authorized:
             body = ("This Telegram chat is not paired. Send your private "
                     "pairing command: /start YOUR_PRIVATE_CODE")
+        elif command == "/history" or text.strip() == HISTORY_BUTTON:
+            enqueue(conn, f"history:{update_id}", chat_id, str(message_id))
+            conn.commit()
+            return
         elif command == "/audit" or text.strip() in (AUDIT_BUTTON, "📋 RSI Event Audit", "📋 ADX Event Audit"):
             body = signal_audit()
         elif command == "/scan" or text.strip() == "🔎 Scan Last 24h":
@@ -376,6 +540,81 @@ def handle_telegram_update(data: dict) -> None:
         # The worker sends this report first; only then it deletes the
         # incoming user message, so no request remains visible in chat.
         enqueue(conn, f"status:{update_id}:req:{message_id}", chat_id, body)
+        conn.commit()
+
+
+async def deliver_special(client: httpx.AsyncClient, endpoint: str, row: sqlite3.Row) -> None:
+    task_id = row["id"]
+    chat_id = row["chat_id"]
+    if task_id.startswith("history:"):
+        with closing(db_connect()) as conn:
+            allowed = is_authorized(conn,chat_id)
+        if not allowed:
+            with closing(db_connect()) as conn:
+                conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
+            return
+        content = await asyncio.to_thread(excel_history,chat_id)
+        filename = f"RSI_History_{datetime.now(NEW_YORK_TZ):%Y-%m-%d}.xlsx"
+        response = await client.post(endpoint+"/sendDocument",
+                                     data={"chat_id":str(chat_id)},
+                                     files={"document":(filename,content,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                                     timeout=120)
+    else:
+        setup_id = int(task_id.split(":")[1])
+        with closing(db_connect()) as conn:
+            setup = conn.execute("SELECT * FROM scanner_setups WHERE id=? AND chat_id=?",(setup_id,chat_id)).fetchone()
+        if setup is None:
+            with closing(db_connect()) as conn:
+                conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
+            return
+        if task_id.startswith("tsedit:"):
+            if setup["message_id"] is None:
+                raise RuntimeError("Missing original message ID")
+            response = await client.post(endpoint+"/editMessageReplyMarkup",json={
+                "chat_id":chat_id,"message_id":setup["message_id"],"reply_markup":setup_keyboard(setup_id,setup["state"]),
+            })
+            # An already unchanged or removed keyboard is harmless.
+            if response.status_code==400 and ("message is not modified" in response.text.lower() or "message to edit not found" in response.text.lower()):
+                with closing(db_connect()) as conn:
+                    conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
+                return
+        elif task_id.startswith("tssetup:"):
+            if setup["message_id"] is not None:
+                with closing(db_connect()) as conn:
+                    conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
+                return
+            response = await client.post(endpoint+"/sendMessage",json={
+                "chat_id":chat_id,"text":row["body"],"reply_markup":setup_keyboard(setup_id,setup["state"]),
+            })
+        else:
+            if setup["reversal_message_id"] is not None:
+                with closing(db_connect()) as conn:
+                    conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
+                return
+            if setup["message_id"] is None:
+                raise RuntimeError("Original message not delivered yet")
+            response = await client.post(endpoint+"/sendMessage",json={
+                "chat_id":chat_id,"text":row["body"],
+                "reply_parameters":{"message_id":setup["message_id"],"allow_sending_without_reply":True},
+            })
+    response.raise_for_status()
+    result=response.json()
+    if not result.get("ok"):
+        raise RuntimeError("Telegram special task returned not-ok")
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if task_id.startswith("tssetup:"):
+            msg_id = result.get("result",{}).get("message_id")
+            if not isinstance(msg_id,int): raise RuntimeError("Missing Telegram message ID")
+            conn.execute("UPDATE scanner_setups SET message_id=? WHERE id=?",(msg_id,setup_id))
+        elif task_id.startswith("tsreversal:"):
+            msg_id=result.get("result",{}).get("message_id")
+            if not isinstance(msg_id,int): raise RuntimeError("Missing reply message ID")
+            conn.execute("UPDATE scanner_setups SET reversal_message_id=?,state='completed' WHERE id=?",(msg_id,setup_id))
+            enqueue(conn,f"tsedit:{setup_id}:completed",chat_id,"")
+        elif task_id.startswith("history:"):
+            enqueue(conn,f"delete_request:{chat_id}:{row['body']}",chat_id,row["body"])
+        conn.execute("DELETE FROM outbox WHERE id=?",(task_id,))
         conn.commit()
 
 
@@ -400,6 +639,9 @@ async def delivery_worker() -> None:
                     is_status = task_id.startswith("status:")
                     is_signal = task_id.startswith(("smt:", "rsi3:"))
                     try:
+                        if task_id.startswith(("tssetup:", "tsreversal:", "tsedit:", "history:")):
+                            await deliver_special(client, endpoint, row)
+                            continue
                         if is_delete:
                             response = await client.post(
                                 endpoint + "/deleteMessage",
@@ -517,7 +759,7 @@ async def configure_telegram() -> bool:
             registration = await client.post(endpoint + "/setWebhook", json={
                 "url": base + "/telegram",
                 "secret_token": config.telegram_webhook_secret,
-                "allowed_updates": ["message"],
+                "allowed_updates": ["message", "callback_query"],
                 "drop_pending_updates": False,
             })
             registration.raise_for_status()
@@ -557,7 +799,7 @@ app = FastAPI(title="RSI Signaller", docs_url=None, redoc_url=None, lifespan=lif
 async def health():
     with closing(db_connect()) as conn:
         count = conn.execute("SELECT COUNT(*) FROM authorized_chats").fetchone()[0]
-    return {"ok": True, "model": "RSI_TOUCH_V3", "telegram_ready": telegram_ready, "paired_chats": count}
+    return {"ok": True, "model": "RSI_TURTLE_SOUP_V4", "telegram_ready": telegram_ready, "paired_chats": count, "persistent_volume": config.database_path.resolve().is_relative_to(Path("/data")) if config else False}
 
 
 @app.post("/tradingview/{secret}")
@@ -580,7 +822,8 @@ async def tradingview_webhook(secret: str, request: Request):
             return {"ok": True, "accepted": accept_rsi_alert(payload["message"])}
         if isinstance(payload, dict) and "symbol" in payload and "side" in payload:
             event = TurtleSoupEvent.model_validate(payload)
-            return {"ok": True, "accepted": record_rsi_event(*event.parsed())}
+            event_id,event_time,_ = event.parsed()
+            return {"ok": True, "accepted": accept_scanner_event(event_id,event_time,event.symbol,event.side,event.kind)}
         if not isinstance(payload, dict):
             raise ValueError("Expected JSON object")
         if payload.get("version") in (3, 4):
@@ -604,5 +847,8 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=503, detail="Telegram delivery is not configured")
     content = await request.json()
     if isinstance(content, dict):
-        handle_telegram_update(content)
+        if "callback_query" in content:
+            await handle_callback(content)
+        else:
+            handle_telegram_update(content)
     return {"ok": True}

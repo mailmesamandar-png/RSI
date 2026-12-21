@@ -159,6 +159,11 @@ def initialize_db() -> None:
                 body TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS rsi_touch_time_idx ON rsi_touch_events_v3(event_time);
+            CREATE TABLE IF NOT EXISTS scanner_cycles (
+                symbol TEXT PRIMARY KEY, cycle INTEGER NOT NULL,
+                stage TEXT NOT NULL, setup_event TEXT, setup_side TEXT,
+                last_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS scanner_events (
                 event_id TEXT PRIMARY KEY,
                 event_time INTEGER NOT NULL,
@@ -299,6 +304,9 @@ def record_rsi_event(event_id: str, event_time: int, body: str) -> bool:
         return False
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        ticker = body.partition(",")[0].split(":")[-1].upper()
+        if conn.execute("SELECT 1 FROM scanner_cycles WHERE symbol=?", (ticker,)).fetchone():
+            return False
         inserted = conn.execute(
             "INSERT OR IGNORE INTO rsi_touch_events_v3(event_id,event_time,body) VALUES(?,?,?)",
             (event_id, event_time, body),
@@ -325,10 +333,15 @@ class TurtleSoupEvent(BaseModel):
     timezone: Literal["ET"]
     timestamp: int = Field(gt=1500000000000)
     event_id: str = Field(min_length=10, max_length=120)
-    kind: Literal["setup", "touch"] = "setup"
+    kind: Literal["arm", "setup", "touch"] = "setup"
+    cycle: int | None = Field(default=None, gt=1500000000000)
 
     def parsed(self) -> tuple[str, int, str]:
         now = int(time.time_ns() / 1_000_000)
+        if self.kind == "arm" and self.cycle != self.timestamp:
+            raise ValueError("Missing M5 timestamp")
+        if self.cycle is not None and not self.timestamp - SIGNAL_RETENTION_MS < self.cycle <= self.timestamp:
+            raise ValueError("Invalid M5 timestamp")
         if self.symbol not in SCANNER_SYMBOLS:
             raise ValueError("Unknown scanner instrument")
         if not now - SIGNAL_RETENTION_MS < self.timestamp <= now + 120000:
@@ -344,8 +357,20 @@ class TurtleSoupEvent(BaseModel):
         return event_id, self.timestamp, body
 
 
-def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str, kind: str) -> bool:
-    """Persist all market events; route only setups and requested reversals."""
+def close_choices(conn, symbol):
+    rows = conn.execute(
+        "SELECT id,chat_id,message_id FROM scanner_setups WHERE symbol=? AND state IN ('pending','waiting')",
+        (symbol,),
+    ).fetchall()
+    for row in rows:
+        conn.execute("UPDATE scanner_setups SET state='closed' WHERE id=?", (row["id"],))
+        if row["message_id"] is not None:
+            enqueue(conn, f"tsedit:{row['id']}:closed", row["chat_id"], "")
+
+
+def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str,
+                         kind: str, cycle: int | None = None) -> bool:
+    """Serialize transitions per ticker. Returning before commit rolls back rejected events."""
     if symbol not in SCANNER_SYMBOLS:
         return False
     body = f"{symbol}, {side}"
@@ -358,15 +383,46 @@ def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str,
         if not inserted:
             conn.commit()
             return False
-        # A reversal is a later M1 touch in the opposite direction to the
-        # original continuation. Match each original post independently.
-        opposite = "SELL" if side == "BUY" else "BUY"
-        waits = conn.execute(
-            """SELECT id,chat_id FROM scanner_setups
-               WHERE state='waiting' AND symbol=? AND side=?
-                 AND selected_at < ? AND event_time < ?""",
-            (symbol, opposite, event_time, event_time),
-        ).fetchall()
+        current = conn.execute("SELECT * FROM scanner_cycles WHERE symbol=?", (symbol,)).fetchone()
+        waits = []
+        if cycle is None:
+            # V4 has no M5 IDs. Stop accepting its messages as each ticker switches to V5.
+            if current or kind == "arm":
+                return False
+            if kind == "touch":
+                waits = conn.execute(
+                    """SELECT id,chat_id FROM scanner_setups WHERE state='waiting'
+                       AND symbol=? AND side<>? AND selected_at < ? AND event_time < ?""",
+                    (symbol, side, event_time, event_time),
+                ).fetchall()
+            else:
+                close_choices(conn, symbol)
+        else:
+            if current and cycle < current["cycle"]:
+                return False
+            if not current or cycle > current["cycle"]:
+                # A setup can beat its arm over HTTP. A terminal touch arriving
+                # first seals the cycle so a delayed setup cannot reopen it.
+                close_choices(conn, symbol)
+                conn.execute("INSERT OR REPLACE INTO scanner_cycles VALUES(?,?,'armed',NULL,NULL,?)",
+                             (symbol, cycle, cycle))
+            elif kind == "arm" or event_time < current["last_ms"]:
+                return False
+            if kind == "setup":
+                if current and cycle == current["cycle"] and current["stage"] != "armed":
+                    return False
+                conn.execute("UPDATE scanner_cycles SET stage='sent',setup_event=?,setup_side=?,last_ms=? WHERE symbol=?",
+                             (event_id, side, event_time, symbol))
+            elif kind == "touch":
+                if current and cycle == current["cycle"]:
+                    if current["stage"] == "closed" or current["setup_side"] == side:
+                        return False
+                    waits = conn.execute(
+                        """SELECT id,chat_id FROM scanner_setups WHERE event_id=? AND state='waiting'
+                           AND selected_at < ? AND chat_id IN (SELECT chat_id FROM authorized_chats)""",
+                        (current["setup_event"], event_time),
+                    ).fetchall()
+                conn.execute("UPDATE scanner_cycles SET stage='closed',last_ms=? WHERE symbol=?", (event_time, symbol))
         for wait in waits:
             setup_id = int(wait["id"])
             conn.execute(
@@ -375,6 +431,8 @@ def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str,
                 (event_id,event_time,setup_id),
             )
             enqueue(conn, f"tsreversal:{setup_id}", wait["chat_id"], body)
+        if cycle is not None and kind == "touch":
+            close_choices(conn, symbol)
         if kind == "setup":
             # Keep legacy audit/status readable. Avoid re-posting a prior
             # scanner event that was already logged before this upgrade.
@@ -640,6 +698,8 @@ async def deliver_special(client: httpx.AsyncClient, endpoint: str, row: sqlite3
             msg_id = result.get("result",{}).get("message_id")
             if not isinstance(msg_id,int): raise RuntimeError("Missing Telegram message ID")
             conn.execute("UPDATE scanner_setups SET message_id=? WHERE id=?",(msg_id,setup_id))
+            if conn.execute("SELECT 1 FROM scanner_setups WHERE id=? AND state='closed'", (setup_id,)).fetchone():
+                enqueue(conn, f"tsedit:{setup_id}:closed", chat_id, "")
         elif task_id.startswith("tsreversal:"):
             msg_id=result.get("result",{}).get("message_id")
             if not isinstance(msg_id,int): raise RuntimeError("Missing reply message ID")
@@ -876,7 +936,7 @@ async def tradingview_webhook(secret: str, request: Request):
             if event.symbol not in SCANNER_SYMBOLS:
                 return {"ok": True, "accepted": False}
             event_id,event_time,_ = event.parsed()
-            return {"ok": True, "accepted": accept_scanner_event(event_id,event_time,event.symbol,event.side,event.kind)}
+            return {"ok": True, "accepted": accept_scanner_event(event_id,event_time,event.symbol,event.side,event.kind,event.cycle)}
         if not isinstance(payload, dict):
             raise ValueError("Expected JSON object")
         if payload.get("version") in (3, 4):
@@ -905,3 +965,4 @@ async def telegram_webhook(request: Request):
         else:
             handle_telegram_update(content)
     return {"ok": True}
+

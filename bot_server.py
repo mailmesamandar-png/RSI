@@ -28,7 +28,25 @@ logging.basicConfig(level=logging.INFO)
 # The HTTP client logs the complete Telegram API URL at INFO level,
 # which would expose the bot token in hosting logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
-PAIRS = ("XAUUSD", "NASDAQ", "BTCUSD", "EURUSD", "USDJPY", "EURJPY")
+SCANNER_SYMBOLS = frozenset({"EURUSD", "EURJPY", "USDJPY", "XAUUSD"})
+
+
+def allowed_symbol(value: str) -> bool:
+    # Accept a single TradingView exchange prefix, never synthetic expressions.
+    return bool(re.fullmatch(r"(?:[A-Z0-9_.-]+:)?[A-Z]{6}", value.upper())) and value.upper().split(":")[-1] in SCANNER_SYMBOLS
+
+
+def allowed_body(body: str) -> bool:
+    return allowed_symbol(body.partition(",")[0])
+
+
+def allowed_delivery(task_id: str, body: str) -> bool:
+    if task_id.startswith("smt:"):
+        pair = body.partition(" — ")[0].split(" / ")
+        return len(pair) == 2 and all(map(allowed_symbol, pair))
+    return allowed_body(body)
+
+
 NEW_YORK_TZ = ZoneInfo("America/New_York")
 STATUS_BUTTON = "📊 RSI Status"
 AUDIT_BUTTON = "📋 RSI Event Audit"
@@ -99,6 +117,7 @@ def db_connect() -> sqlite3.Connection:
     config.database_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(str(config.database_path), timeout=10)
     connection.row_factory = sqlite3.Row
+    connection.create_function("allowed_body", 1, allowed_body)
     return connection
 
 
@@ -226,6 +245,8 @@ def format_sweep(item: SweepEvent) -> str:
 
 
 def accept_sweep(item: SweepEvent) -> bool:
+    if not (allowed_symbol(item.main) and allowed_symbol(item.follower)):
+        return False
     item.check_logic()
     body = format_sweep(item)
     with closing(db_connect()) as conn:
@@ -274,6 +295,8 @@ def parse_rsi_alert(raw: str) -> tuple[str, int, str]:
 
 
 def record_rsi_event(event_id: str, event_time: int, body: str) -> bool:
+    if not allowed_body(body):
+        return False
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         inserted = conn.execute(
@@ -289,9 +312,8 @@ def record_rsi_event(event_id: str, event_time: int, body: str) -> bool:
     return bool(inserted)
 
 
-SCANNER_SYMBOLS = {"EURUSD", "USDJPY", "EURJPY", "USDCAD", "EURGBP", "XAUUSD"}
 SCANNER_TEXT_PATTERN = re.compile(
-    r"(?P<symbol>[A-Z]{6}),\s*(?P<side>BUY|SELL),\s*(?P<time>(?:[01]\d|2[0-3]):[0-5]\d) ET"
+    r"(?P<symbol>[A-Z0-9_.!:/&+\-]{1,90}),\s*(?P<side>BUY|SELL),\s*(?P<time>(?:[01]\d|2[0-3]):[0-5]\d) ET"
 )
 
 
@@ -324,6 +346,8 @@ class TurtleSoupEvent(BaseModel):
 
 def accept_scanner_event(event_id: str, event_time: int, symbol: str, side: str, kind: str) -> bool:
     """Persist all market events; route only setups and requested reversals."""
+    if symbol not in SCANNER_SYMBOLS:
+        return False
     body = f"{symbol}, {side}"
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -396,7 +420,7 @@ async def handle_callback(data: dict) -> None:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM scanner_setups WHERE id=? AND chat_id=? AND message_id=?",
                                (int(action[2]),chat_id,message_id)).fetchone()
-            if row and is_authorized(conn,chat_id):
+            if row and row["symbol"] in SCANNER_SYMBOLS and is_authorized(conn,chat_id):
                 if row["state"] == "pending" and action[1] in ("C","R"):
                     state = "accepted" if action[1]=="C" else "waiting"
                     selected = time.time_ns()//1_000_000
@@ -458,7 +482,7 @@ def accept_rsi_alert(raw: str) -> bool:
     if match is None:
         return record_rsi_event(*parse_rsi_alert(raw))
     if match["symbol"] not in SCANNER_SYMBOLS:
-        raise ValueError("Unknown scanner instrument")
+        return False
     # Text mode deliberately has no event ID and includes only HH:mm.
     # Assign a fresh delivery ID for each received alert so that legitimate
     # repeated signals within one minute are preserved. JSON mode is the
@@ -476,13 +500,13 @@ def accept_rsi_alert(raw: str) -> bool:
 def signal_audit() -> str:
     cutoff = int(time.time() * 1000) - SIGNAL_RETENTION_MS
     with closing(db_connect()) as conn:
-        rows = conn.execute("SELECT body FROM rsi_touch_events_v3 WHERE event_time >= ? ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
+        rows = conn.execute("SELECT body FROM rsi_touch_events_v3 WHERE event_time >= ? AND allowed_body(body) ORDER BY event_time DESC LIMIT 12", (cutoff,)).fetchall()
     return "\n\n".join(row["body"] for row in rows) if rows else "No RSI alerts in the last 24h."
 
 
 def current_status() -> str:
     with closing(db_connect()) as conn:
-        row = conn.execute("SELECT body FROM rsi_touch_events_v3 ORDER BY event_time DESC LIMIT 1").fetchone()
+        row = conn.execute("SELECT body FROM rsi_touch_events_v3 WHERE allowed_body(body) ORDER BY event_time DESC LIMIT 1").fetchone()
     return "RSI Signaller\nLast received event:\n" + (row["body"] if row else "None yet. Enable the new TradingView alert.")
 
 
@@ -569,7 +593,10 @@ async def deliver_special(client: httpx.AsyncClient, endpoint: str, row: sqlite3
         setup_id = int(task_id.split(":")[1])
         with closing(db_connect()) as conn:
             setup = conn.execute("SELECT * FROM scanner_setups WHERE id=? AND chat_id=?",(setup_id,chat_id)).fetchone()
-        if setup is None:
+            active = is_authorized(conn, chat_id) and conn.execute(
+                "SELECT 1 FROM outbox WHERE id=? AND chat_id=?", (task_id, chat_id)
+            ).fetchone()
+        if not active or setup is None or setup["symbol"] not in SCANNER_SYMBOLS:
             with closing(db_connect()) as conn:
                 conn.execute("DELETE FROM outbox WHERE id=?",(task_id,));conn.commit()
             return
@@ -645,6 +672,12 @@ async def delivery_worker() -> None:
                     is_status = task_id.startswith("status:")
                     is_signal = task_id.startswith(("smt:", "rsi3:"))
                     try:
+                        # Apply the same filter to retries queued before deployment.
+                        if (is_signal or task_id.startswith(("tssetup:", "tsreversal:"))) and not allowed_delivery(task_id, row["body"]):
+                            with closing(db_connect()) as conn:
+                                conn.execute("DELETE FROM outbox WHERE id=?", (task_id,))
+                                conn.commit()
+                            continue
                         if task_id.startswith(("tssetup:", "tsreversal:", "tsedit:", "history:")):
                             await deliver_special(client, endpoint, row)
                             continue
@@ -840,6 +873,8 @@ async def tradingview_webhook(secret: str, request: Request):
             return {"ok": True, "accepted": accept_rsi_alert(payload["message"])}
         if isinstance(payload, dict) and "symbol" in payload and "side" in payload:
             event = TurtleSoupEvent.model_validate(payload)
+            if event.symbol not in SCANNER_SYMBOLS:
+                return {"ok": True, "accepted": False}
             event_id,event_time,_ = event.parsed()
             return {"ok": True, "accepted": accept_scanner_event(event_id,event_time,event.symbol,event.side,event.kind)}
         if not isinstance(payload, dict):

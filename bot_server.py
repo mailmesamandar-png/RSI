@@ -230,13 +230,15 @@ def accept_triangle(body: str) -> bool:
 
 def queue_private_demo():
     # One-shot deployment request. Never send a demo through the broadcast path.
-    target = os.environ.get("PRIVATE_TRIANGLE_DEMO_ONCE", "")
+    target, _, batch = os.environ.get("PRIVATE_TRIANGLE_DEMO_ONCE", "").partition(":")
+    if batch and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", batch):
+        return
     if not target.isdecimal() or not 0 < int(target) < 2**52:
         return
     chat = int(target)
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        marker = f"triangle_demo_once:{chat}"
+        marker = f"triangle_demo_once:{chat}" + (f":{batch}" if batch else "")
         if not conn.execute("INSERT OR IGNORE INTO settings VALUES(?, '1')", (marker,)).rowcount:
             return
         if not is_authorized(conn, chat):

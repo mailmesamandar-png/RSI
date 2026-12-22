@@ -238,6 +238,37 @@ def accept_finish(match):
     return True
 
 
+# Each currency follows its own market clock. Window identity includes the
+# local trading date so delayed retries cannot leak into a later session.
+TOKYO_TZ = ZoneInfo("Asia/Tokyo")
+FRANKFURT_TZ = ZoneInfo("Europe/Berlin")
+LONDON_TZ = ZoneInfo("Europe/London")
+
+
+def trading_window(symbol: str, epoch_ms: int):
+    instant = datetime.fromtimestamp(epoch_ms / 1000, timezone.utc)
+    if symbol in ("EURJPY", "USDJPY"):
+        tokyo = instant.astimezone(TOKYO_TZ)
+        if tokyo.weekday() < 5 and 540 <= tokyo.hour*60 + tokyo.minute < 630:
+            return "Tokyo", tokyo.date()
+    if symbol in ("EURUSD", "EURJPY"):
+        frankfurt = instant.astimezone(FRANKFURT_TZ)
+        london = instant.astimezone(LONDON_TZ)
+        if (frankfurt.weekday() < 5 and frankfurt.date() == london.date()
+                and frankfurt.hour >= 8 and london.hour*60 + london.minute < 540):
+            return "Europe", frankfurt.date()
+    if symbol in ("EURUSD", "USDJPY"):
+        ny = instant.astimezone(NEW_YORK_TZ)
+        if ny.weekday() < 5 and 480 <= ny.hour*60 + ny.minute < 600:
+            return "New York", ny.date()
+    return None
+
+
+def can_open(symbol: str, start_ms: int) -> bool:
+    window = trading_window(symbol, start_ms)
+    return window is not None and window == trading_window(symbol, int(time.time()*1000))
+
+
 def accept_triangle(body: str) -> bool:
     assert config is not None
     finish = FINISH.fullmatch(body)
@@ -249,6 +280,9 @@ def accept_triangle(body: str) -> bool:
         return False
     symbol, side, opening = match.groups()
     start = eastern_ms(opening)
+    if not can_open(symbol, start):
+        LOG.info("Triangle %s ignored outside its opening window", symbol)
+        return False
     if not -120000 <= time.time()*1000 - start <= config.stale_after_minutes*60000:
         raise ValueError("Stale or future event")
     key = hashlib.sha256(f"{symbol}:{side}:{start}".encode()).hexdigest()
@@ -329,7 +363,7 @@ async def deliver_triangle(client, endpoint, row):
     edit = phase == "edit"
     ending = phase == "end"
     with closing(db_connect()) as conn:
-        post = conn.execute("""SELECT p.*,t.opening,t.ending,t.end_ms FROM triangle_posts p JOIN triangle t USING(id)
+        post = conn.execute("""SELECT p.*,t.opening,t.ending,t.end_ms,t.start_ms FROM triangle_posts p JOIN triangle t USING(id)
             JOIN authorized_chats USING(chat_id) JOIN outbox o ON o.chat_id=p.chat_id
             WHERE p.id=? AND p.chat_id=? AND o.id=?""", (key,chat,task)).fetchone()
         if (not post or phase not in ("start","edit","end")
@@ -339,6 +373,13 @@ async def deliver_triangle(client, endpoint, row):
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
             conn.commit()
             return
+        # Recheck the clock for delayed deliveries, never for edits or END.
+        if phase == "start" and not key.startswith("demo-"):
+            symbol = TRIANGLE.fullmatch(post["opening"])[1]
+            if not can_open(symbol, post["start_ms"]):
+                conn.execute("DELETE FROM outbox WHERE id=?", (task,))
+                conn.commit()
+                return
     buttons = [[{"text":"Accept","callback_data":"tr:a"},
                 {"text":"Cancel","callback_data":"tr:c"}]] if post["decision"]=="Pending" else []
     payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"]),
@@ -746,3 +787,5 @@ async def telegram_webhook(request: Request):
         else:
             handle_telegram_update(content)
     return {"ok": True}
+
+

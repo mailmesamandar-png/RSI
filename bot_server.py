@@ -155,7 +155,6 @@ def initialize_db() -> None:
                                        WHERE original IS NOT NULL""").fetchall():
                 enqueue(conn, f"tri:edit:{row['id']}:{row['chat_id']}", row["chat_id"], "")
             conn.execute("DELETE FROM outbox WHERE id LIKE 'status:%' AND body LIKE '% FINISHED,%'")
-        conn.execute("DELETE FROM outbox WHERE id LIKE 'tri:end:%'")
         # Drain only obsolete tasks. Keep previous signal history and opt-ins.
         conn.execute("""DELETE FROM outbox WHERE id NOT LIKE 'tri:%'
                      AND id NOT LIKE 'history:%' AND id NOT LIKE 'status:%'
@@ -189,6 +188,7 @@ def enqueue(conn: sqlite3.Connection, unique_id: str, chat_id: int, body: str) -
 # Only the original True Reversal opening format creates a signal.
 CLOCK = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"
 TRIANGLE = re.compile(rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL), ({CLOCK}) ET")
+FINISH = re.compile(rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL) FINISHED, ({CLOCK}) ET, start ({CLOCK}) ET, ([0-9]{{1,10}})s")
 CHOICES = {"tr:a": "Accepted", "tr:c": "Canceled"}
 MARKS = {"Accepted": " ✅", "Canceled": " ❌", "Pending": ""}
 
@@ -203,8 +203,46 @@ def eastern_ms(clock: str) -> int:
     return int(min(valid, key=lambda t: abs(time.time()-t)) * 1000)
 
 
+def queue_end(conn, key, chat):
+    # Only queue a reply once both the opening message ID and END are durable.
+    row = conn.execute("""SELECT t.ending FROM triangle t JOIN triangle_posts p USING(id)
+        JOIN authorized_chats USING(chat_id) WHERE t.id=? AND p.chat_id=?
+        AND p.original IS NOT NULL AND p.reply IS NULL AND p.stopped=0
+        AND t.ending IS NOT NULL""", (key, chat)).fetchone()
+    if row:
+        enqueue(conn, f"tri:end:{key}:{chat}", chat, row["ending"])
+
+
+def accept_finish(match):
+    symbol, side, ending, opening, seconds = match.groups()
+    end = eastern_ms(ending)
+    if not -120000 <= time.time()*1000 - end <= config.stale_after_minutes*60000:
+        raise ValueError("Stale or future END")
+    start = eastern_ms(opening)
+    duration = int(seconds)
+    # V3 truncates its live stamps and elapsed seconds independently.
+    if end < start or (end-start)//1000 - duration not in (0, 1):
+        raise ValueError("Inconsistent END time")
+    key = hashlib.sha256(f"{symbol}:{side}:{start}".encode()).hexdigest()
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # An END can arrive before START. An empty opening is never broadcast.
+        conn.execute("INSERT OR IGNORE INTO triangle(id,start_ms) VALUES(?,?)", (key,start))
+        if not conn.execute("""UPDATE triangle SET ending=?,end_ms=?,duration=?
+                WHERE id=? AND ending IS NULL""",(match[0],end,duration,key)).rowcount:
+            return False
+        for chat in authorized_chats(conn):
+            queue_end(conn, key, chat)
+        conn.commit()
+    LOG.info("Triangle %s %s END recorded", symbol, side)
+    return True
+
+
 def accept_triangle(body: str) -> bool:
     assert config is not None
+    finish = FINISH.fullmatch(body)
+    if finish:
+        return accept_finish(finish)
     match = TRIANGLE.fullmatch(body)
     if not match:
         LOG.info("Ignored non-Triangle alert")
@@ -289,11 +327,15 @@ async def deliver_triangle(client, endpoint, row):
     task, chat = row["id"], row["chat_id"]
     _, phase, key, _ = task.split(":")
     edit = phase == "edit"
+    ending = phase == "end"
     with closing(db_connect()) as conn:
-        post = conn.execute("""SELECT p.*,t.opening FROM triangle_posts p JOIN triangle t USING(id)
+        post = conn.execute("""SELECT p.*,t.opening,t.ending,t.end_ms FROM triangle_posts p JOIN triangle t USING(id)
             JOIN authorized_chats USING(chat_id) JOIN outbox o ON o.chat_id=p.chat_id
             WHERE p.id=? AND p.chat_id=? AND o.id=?""", (key,chat,task)).fetchone()
-        if not post or phase not in ("start","edit") or edit != (post["original"] is not None) or (not edit and post["stopped"]):
+        if (not post or phase not in ("start","edit","end")
+                or (edit or ending) != (post["original"] is not None)
+                or (not edit and post["stopped"])
+                or (ending and (post["reply"] is not None or not post["ending"] or key.startswith("demo-")))):
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
             conn.commit()
             return
@@ -305,11 +347,22 @@ async def deliver_triangle(client, endpoint, row):
         payload["text"] = "🧪 TEST ONLY  •  " + payload["text"]
     if edit:
         payload["message_id"] = post["original"]
+    if ending:
+        stamp = datetime.fromtimestamp(post["end_ms"]/1000, NEW_YORK_TZ)
+        payload = {"chat_id":chat, "text":f"END  •  {stamp:%H:%M:%S} ET\ncurrency confirmation lost",
+                   "reply_parameters":{"message_id":post["original"], "allow_sending_without_reply":False}}
     response = await client.post(endpoint+("/editMessageText" if edit else "/sendMessage"),json=payload)
     if response.status_code == 403:
         with closing(db_connect()) as conn:
             conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat,))
             conn.execute("DELETE FROM outbox WHERE chat_id=?", (chat,))
+            conn.commit()
+        return
+    if ending and response.status_code == 400 and "reply" in response.text.lower() and "not found" in response.text.lower():
+        # Do not turn a deleted original into a standalone message.
+        LOG.warning("END reply unavailable: original Telegram post missing")
+        with closing(db_connect()) as conn:
+            conn.execute("DELETE FROM outbox WHERE id=?", (task,))
             conn.commit()
         return
     noop = edit and response.status_code == 400 and any(msg in response.text.lower() for msg in
@@ -322,8 +375,12 @@ async def deliver_triangle(client, endpoint, row):
             raise RuntimeError("Telegram delivery unconfirmed")
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if not edit:
+        if ending:
+            conn.execute("UPDATE triangle_posts SET reply=? WHERE id=? AND chat_id=?", (mid,key,chat))
+            conn.execute("DELETE FROM outbox WHERE id=?", (task,))
+        elif not edit:
             conn.execute("UPDATE triangle_posts SET original=? WHERE id=? AND chat_id=?", (mid,key,chat))
+            queue_end(conn,key,chat)
         # A click during a pending keyboard update must still get its final edit.
         conn.execute("""DELETE FROM outbox WHERE id=? AND EXISTS(
             SELECT 1 FROM triangle_posts WHERE id=? AND chat_id=? AND decision=?)""",
@@ -416,7 +473,7 @@ def handle_telegram_update(data: dict) -> None:
         elif command == "/stop":
             conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat_id,))
             conn.execute("DELETE FROM outbox WHERE chat_id=? AND id NOT LIKE 'tri:edit:%'", (chat_id,))
-            conn.execute("UPDATE triangle_posts SET stopped=1 WHERE chat_id=? AND original IS NULL", (chat_id,))
+            conn.execute("UPDATE triangle_posts SET stopped=1 WHERE chat_id=? AND reply IS NULL", (chat_id,))
             body = "Unsubscribed. Send /start whenever you want signals again."
         elif not authorized:
             body = "Send /start to subscribe to free RSI alerts."
@@ -689,4 +746,3 @@ async def telegram_webhook(request: Request):
         else:
             handle_telegram_update(content)
     return {"ok": True}
-

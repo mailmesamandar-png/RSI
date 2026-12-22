@@ -228,6 +228,33 @@ def accept_triangle(body: str) -> bool:
     return True
 
 
+def queue_private_demo():
+    # One-shot deployment request. Never send a demo through the broadcast path.
+    target = os.environ.get("PRIVATE_TRIANGLE_DEMO_ONCE", "")
+    if not target.isdecimal() or not 0 < int(target) < 2**52:
+        return
+    chat = int(target)
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        marker = f"triangle_demo_once:{chat}"
+        if not conn.execute("INSERT OR IGNORE INTO settings VALUES(?, '1')", (marker,)).rowcount:
+            return
+        if not is_authorized(conn, chat):
+            LOG.warning("Triangle demo recipient is not subscribed")
+            conn.commit()
+            return
+        now = datetime.now(NEW_YORK_TZ)
+        for i, signal in enumerate(("EURUSD, BUY", "USDJPY, SELL", "EURJPY, BUY")):
+            key = "demo-" + hashlib.sha256(f"{marker}-{i}".encode()).hexdigest()
+            body = f"{signal}, {now:%Y-%m-%d %H:%M:%S} ET"
+            conn.execute("INSERT INTO triangle(id,start_ms,opening) VALUES(?,?,?)",
+                         (key,int(now.timestamp()*1000),body))
+            conn.execute("INSERT INTO triangle_posts(id,chat_id) VALUES(?,?)", (key,chat))
+            enqueue(conn, f"tri:start:{key}:{chat}", chat, body)
+        conn.commit()
+    LOG.info("Triangle private demo queued")
+
+
 def post_text(opening, decision):
     ticker, side, stamp = TRIANGLE.fullmatch(opening).groups()
     return f"{ticker}  •  {side}  •  {stamp[-8:]} ET{MARKS[decision]}"
@@ -272,6 +299,8 @@ async def deliver_triangle(client, endpoint, row):
                 {"text":"Cancel","callback_data":"tr:c"}]] if post["decision"]=="Pending" else []
     payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"]),
                "reply_markup":{"inline_keyboard":buttons}}
+    if key.startswith("demo-"):
+        payload["text"] = "🧪 TEST ONLY  •  " + payload["text"]
     if edit:
         payload["message_id"] = post["original"]
     response = await client.post(endpoint+("/editMessageText" if edit else "/sendMessage"),json=payload)
@@ -298,7 +327,7 @@ async def deliver_triangle(client, endpoint, row):
             SELECT 1 FROM triangle_posts WHERE id=? AND chat_id=? AND decision=?)""",
             (task,key,chat,post["decision"]))
         conn.commit()
-    LOG.info("Telegram Triangle %s %s",phase,"unchanged or unavailable" if noop else "delivered")
+    LOG.info("Telegram Triangle %s %s", ("demo " if key.startswith("demo-") else "") + phase,"unchanged or unavailable" if noop else "delivered")
 
 
 def excel_history(chat_id: int) -> bytes:
@@ -306,7 +335,7 @@ def excel_history(chat_id: int) -> bytes:
         return datetime.fromtimestamp(ms/1000,NEW_YORK_TZ).replace(tzinfo=None,microsecond=0)
     with closing(db_connect()) as conn:
         rows = conn.execute("""SELECT opening,start_ms,decision,decided_ms FROM triangle
-            JOIN triangle_posts USING(id) WHERE chat_id=? AND original IS NOT NULL
+            JOIN triangle_posts USING(id) WHERE chat_id=? AND original IS NOT NULL AND id NOT LIKE 'demo-%'
             ORDER BY start_ms,original""",(chat_id,)).fetchall()
     wb = Workbook()
     ws = wb.active
@@ -342,7 +371,7 @@ def excel_history(chat_id: int) -> bytes:
 
 def current_status() -> str:
     with closing(db_connect()) as conn:
-        row = conn.execute("SELECT opening FROM triangle WHERE opening IS NOT NULL ORDER BY start_ms DESC LIMIT 1").fetchone()
+        row = conn.execute("SELECT opening FROM triangle WHERE opening IS NOT NULL AND id NOT LIKE 'demo-%' ORDER BY start_ms DESC LIMIT 1").fetchone()
     return "True Reversal M1 v3\n" + ("Latest signal: " + row[0] if row else "Waiting for the first TradingView signal.")
 
 
@@ -588,6 +617,8 @@ async def lifespan(app: FastAPI):
     config = Config()
     initialize_db()
     telegram_ready = await configure_telegram()
+    if telegram_ready:
+        queue_private_demo()
     worker = asyncio.create_task(delivery_worker()) if telegram_ready else None
     try:
         yield

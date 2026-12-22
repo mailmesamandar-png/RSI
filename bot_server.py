@@ -15,6 +15,8 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -142,6 +144,18 @@ def initialize_db() -> None:
             );
             """
         )
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(triangle_posts)")}
+        if "decision" not in columns:
+            conn.execute("ALTER TABLE triangle_posts ADD COLUMN decision TEXT NOT NULL DEFAULT 'Pending'")
+            conn.execute("ALTER TABLE triangle_posts ADD COLUMN decided_ms INTEGER")
+            conn.execute("CREATE UNIQUE INDEX triangle_message ON triangle_posts(chat_id,original)")
+            # Add controls to prior opening posts once, without sending duplicates.
+            for row in conn.execute("""SELECT id,chat_id FROM triangle_posts JOIN authorized_chats USING(chat_id)
+                                       WHERE original IS NOT NULL""").fetchall():
+                enqueue(conn, f"tri:edit:{row['id']}:{row['chat_id']}", row["chat_id"], "")
+            conn.execute("DELETE FROM outbox WHERE id LIKE 'status:%' AND body LIKE '% FINISHED,%'")
+        conn.execute("DELETE FROM outbox WHERE id LIKE 'tri:end:%'")
         # Drain only obsolete tasks. Keep previous signal history and opt-ins.
         conn.execute("""DELETE FROM outbox WHERE id NOT LIKE 'tri:%'
                      AND id NOT LIKE 'history:%' AND id NOT LIKE 'status:%'
@@ -172,12 +186,11 @@ def enqueue(conn: sqlite3.Connection, unique_id: str, chat_id: int, body: str) -
     )
 
 
-# Match only the two literal alert() formats in True_Reversal_M1_v3.pine.
+# Only the original True Reversal opening format creates a signal.
 CLOCK = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"
-TRIANGLE = re.compile(
-    rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL)(?:, ({CLOCK}) ET"
-    rf"| FINISHED, ({CLOCK}) ET, start ({CLOCK}) ET, ([0-9]{{1,8}})s)"
-)
+TRIANGLE = re.compile(rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL), ({CLOCK}) ET")
+CHOICES = {"tr:a": "Accepted", "tr:c": "Canceled"}
+MARKS = {"Accepted": " ✅", "Canceled": " ❌", "Pending": ""}
 
 
 def eastern_ms(clock: str) -> int:
@@ -196,129 +209,141 @@ def accept_triangle(body: str) -> bool:
     if not match:
         LOG.info("Ignored non-Triangle alert")
         return False
-    symbol, side, opening, ending, origin, duration = match.groups()
-    stamp = eastern_ms(opening or ending)
-    if not -120000 <= time.time()*1000 - stamp <= config.stale_after_minutes*60000:
+    symbol, side, opening = match.groups()
+    start = eastern_ms(opening)
+    if not -120000 <= time.time()*1000 - start <= config.stale_after_minutes*60000:
         raise ValueError("Stale or future event")
-    start = stamp if opening else eastern_ms(origin)
-    if ending and (start > stamp or abs((stamp-start)//1000-int(duration)) > 1):
-        raise ValueError("Inconsistent duration")
     key = hashlib.sha256(f"{symbol}:{side}:{start}".encode()).hexdigest()
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT OR IGNORE INTO triangle(id,start_ms) VALUES(?,?)", (key,start))
-        if opening:
-            changed = conn.execute("UPDATE triangle SET opening=? WHERE id=? AND opening IS NULL",
-                                   (body,key)).rowcount
-            if changed:
-                conn.execute("INSERT INTO triangle_posts(id,chat_id) SELECT ?,chat_id FROM authorized_chats", (key,))
-        else:
-            changed = conn.execute("UPDATE triangle SET ending=?,end_ms=?,duration=? WHERE id=? AND ending IS NULL",
-                                   (body,stamp,int(duration),key)).rowcount
-        if not changed:
+        if not conn.execute("UPDATE triangle SET opening=? WHERE id=? AND opening IS NULL",
+                            (body,key)).rowcount:
             return False
-        # A finish can arrive first. Queue replies only after the opening
-        # message has its own Telegram ID in the recipient's private chat.
-        if opening:
-            for chat in authorized_chats(conn):
-                enqueue(conn, f"tri:start:{key}:{chat}", chat, body)
-        else:
-            for row in conn.execute("SELECT chat_id FROM triangle_posts WHERE id=? AND original IS NOT NULL AND stopped=0", (key,)):
-                chat = row["chat_id"]
-                enqueue(conn, f"tri:end:{key}:{chat}", chat, body)
+        conn.execute("INSERT INTO triangle_posts(id,chat_id) SELECT ?,chat_id FROM authorized_chats", (key,))
+        for chat in authorized_chats(conn):
+            enqueue(conn, f"tri:start:{key}:{chat}", chat, body)
         conn.commit()
-    LOG.info("Triangle %s %s %s", symbol, side, "start" if opening else "finish")
+    LOG.info("Triangle %s %s start",symbol,side)
     return True
+
+
+def post_text(opening, decision):
+    ticker, side, stamp = TRIANGLE.fullmatch(opening).groups()
+    return f"{ticker}  •  {side}  •  {stamp[-8:]} ET{MARKS[decision]}"
+
+
+def decide(callback):
+    chat = (callback.get("message") or {}).get("chat") or {}
+    user = (callback.get("from") or {}).get("id")
+    mid = (callback.get("message") or {}).get("message_id")
+    choice = CHOICES.get(callback.get("data"))
+    if not (choice and isinstance(user,int) and isinstance(mid,int)
+            and chat.get("type") == "private" and chat.get("id") == user):
+        return "Unavailable"
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        post = conn.execute("SELECT id,decision FROM triangle_posts WHERE chat_id=? AND original=?",
+                            (user,mid)).fetchone()
+        if not post or not is_authorized(conn,user):
+            return "Unavailable"
+        if post["decision"] != "Pending":
+            return post["decision"]
+        conn.execute("UPDATE triangle_posts SET decision=?,decided_ms=? WHERE chat_id=? AND original=?",
+                     (choice,time.time_ns()//1_000_000,user,mid))
+        enqueue(conn, f"tri:edit:{post['id']}:{user}", user, "")
+        conn.commit()
+    return choice
 
 
 async def deliver_triangle(client, endpoint, row):
     task, chat = row["id"], row["chat_id"]
     _, phase, key, _ = task.split(":")
+    edit = phase == "edit"
     with closing(db_connect()) as conn:
-        post = conn.execute("""SELECT p.* FROM triangle_posts p JOIN authorized_chats USING(chat_id)
-            JOIN outbox o ON o.chat_id=p.chat_id WHERE p.id=? AND p.chat_id=? AND o.id=? AND p.stopped=0""",
-            (key, chat, task)).fetchone()
-        if not post or post["original" if phase=="start" else "reply"] is not None:
+        post = conn.execute("""SELECT p.*,t.opening FROM triangle_posts p JOIN triangle t USING(id)
+            JOIN authorized_chats USING(chat_id) JOIN outbox o ON o.chat_id=p.chat_id
+            WHERE p.id=? AND p.chat_id=? AND o.id=?""", (key,chat,task)).fetchone()
+        if not post or phase not in ("start","edit") or edit != (post["original"] is not None) or (not edit and post["stopped"]):
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
             conn.commit()
             return
-    payload = {"chat_id":chat, "text":row["body"]}
-    if phase == "end":
-        payload["reply_parameters"] = {"message_id":post["original"],"allow_sending_without_reply":True}
-    response = await client.post(endpoint+"/sendMessage", json=payload)
+    buttons = [[{"text":"Accept","callback_data":"tr:a"},
+                {"text":"Cancel","callback_data":"tr:c"}]] if post["decision"]=="Pending" else []
+    payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"]),
+               "reply_markup":{"inline_keyboard":buttons}}
+    if edit:
+        payload["message_id"] = post["original"]
+    response = await client.post(endpoint+("/editMessageText" if edit else "/sendMessage"),json=payload)
     if response.status_code == 403:
         with closing(db_connect()) as conn:
             conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat,))
-            conn.execute("UPDATE triangle_posts SET stopped=1 WHERE chat_id=? AND reply IS NULL", (chat,))
             conn.execute("DELETE FROM outbox WHERE chat_id=?", (chat,))
             conn.commit()
         return
-    response.raise_for_status()
-    data = response.json()
-    mid = data.get("result",{}).get("message_id")
-    if not data.get("ok") or not isinstance(mid,int):
-        raise RuntimeError("Telegram delivery unconfirmed")
+    noop = edit and response.status_code == 400 and any(msg in response.text.lower() for msg in
+        ("message is not modified","message to edit not found","message can't be edited"))
+    if not noop:
+        response.raise_for_status()
+        data = response.json()
+        mid = data.get("result",{}).get("message_id")
+        if not data.get("ok") or not isinstance(mid,int):
+            raise RuntimeError("Telegram delivery unconfirmed")
     with closing(db_connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if phase == "start":
+        if not edit:
             conn.execute("UPDATE triangle_posts SET original=? WHERE id=? AND chat_id=?", (mid,key,chat))
-            end = conn.execute("""SELECT ending FROM triangle JOIN triangle_posts USING(id)
-                WHERE id=? AND chat_id=? AND stopped=0""", (key,chat)).fetchone()
-            if end and end["ending"]:
-                enqueue(conn, f"tri:end:{key}:{chat}", chat, end["ending"])
-        else:
-            conn.execute("UPDATE triangle_posts SET reply=? WHERE id=? AND chat_id=?", (mid,key,chat))
-        conn.execute("DELETE FROM outbox WHERE id=?", (task,))
+        # A click during a pending keyboard update must still get its final edit.
+        conn.execute("""DELETE FROM outbox WHERE id=? AND EXISTS(
+            SELECT 1 FROM triangle_posts WHERE id=? AND chat_id=? AND decision=?)""",
+            (task,key,chat,post["decision"]))
         conn.commit()
-    LOG.info("Telegram Triangle %s delivered",phase)
+    LOG.info("Telegram Triangle %s %s",phase,"unchanged or unavailable" if noop else "delivered")
 
 
 def excel_history(chat_id: int) -> bytes:
-    """All retained signal history, not a rolling 24-hour window."""
-    def et(ms):
-        return datetime.fromtimestamp(ms/1000, timezone.utc).astimezone(NEW_YORK_TZ).strftime("%Y-%m-%d %H:%M:%S %Z") if ms else ""
-    def safe(v):
-        return "'"+v if isinstance(v,str) and v[:1] in ("=","+","-","@") else v
-    wb = Workbook(write_only=True)
-    summary = wb.create_sheet("Summary")
-    summary.append(["Metric", "Count"])
+    def eastern(ms):
+        return datetime.fromtimestamp(ms/1000,NEW_YORK_TZ).replace(tzinfo=None,microsecond=0)
     with closing(db_connect()) as conn:
-        rows = conn.execute("SELECT state,count(*) AS n FROM scanner_setups WHERE chat_id=? GROUP BY state",(chat_id,)).fetchall()
-        summary.append(["Original signals",sum(r["n"] for r in rows)])
-        for row in rows: summary.append([row["state"],row["n"]])
-        legacy_count = conn.execute("SELECT count(*) FROM rsi_touch_events_v3 r WHERE NOT EXISTS(SELECT 1 FROM scanner_events s WHERE s.event_id=r.event_id)").fetchone()[0]
-        summary.append(["Legacy received events", legacy_count])
-        def sheets(name, columns, data):
-            sheet = wb.create_sheet(name)
-            sheet.append(columns)
-            index=0
-            for row in data:
-                if index and index%1_000_000==0:
-                    sheet=wb.create_sheet(f"{name} {index//1_000_000+1}")
-                    sheet.append(columns)
-                sheet.append([safe(v) for v in row])
-                index+=1
-        rows = conn.execute("""SELECT opening,ending,duration,original,reply FROM triangle
-            JOIN triangle_posts USING(id) WHERE chat_id=? AND original IS NOT NULL ORDER BY start_ms""", (chat_id,)).fetchall()
-        summary.append(["True Reversal signals",len(rows)])
-        sheets("True Reversal", ["Start ET","Finish ET","Seconds","Original message ID","Reply message ID"], rows)
-        rows = conn.execute("SELECT * FROM scanner_setups WHERE chat_id=? ORDER BY event_time,id",(chat_id,))
-        sheets("Signals",["Setup ID","Ticker","Direction","Signal time ET","Status","Choice time ET","Reversal time ET","Original message ID","Reply message ID"],
-               ((r["id"],r["symbol"],r["side"],et(r["event_time"]),r["state"],et(r["selected_at"]),et(r["reversal_time"]),r["message_id"],r["reversal_message_id"]) for r in rows))
-        rows = conn.execute("SELECT * FROM rsi_touch_events_v3 r WHERE NOT EXISTS(SELECT 1 FROM scanner_events s WHERE s.event_id=r.event_id) ORDER BY event_time")
-        sheets("Legacy events",["Time ET","Original alert"],((et(r["event_time"]),r["body"]) for r in rows))
-        rows = conn.execute("SELECT event_time,symbol,side,kind FROM scanner_events ORDER BY event_time")
-        sheets("Market events",["Time ET","Ticker","Direction","Event type"],((et(r["event_time"]),r["symbol"],r["side"],r["kind"]) for r in rows))
-    stream=io.BytesIO()
+        rows = conn.execute("""SELECT opening,start_ms,decision,decided_ms FROM triangle
+            JOIN triangle_posts USING(id) WHERE chat_id=? AND original IS NOT NULL
+            ORDER BY start_ms,original""",(chat_id,)).fetchall()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "True Reversal"
+    ws.freeze_panes = "A2"
+    ws.sheet_view.showGridLines = False
+    ws.append(["Date (ET)", "Time (ET)", "Ticker", "Direction", "Status", "Decision time (ET)"])
+    colors = {"Accepted":("DCFCE7","166534"),"Canceled":("FEE2E2","991B1B"),"Pending":("FEF3C7","92400E")}
+    for idx,r in enumerate(rows,2):
+        dt = eastern(r["start_ms"])
+        ticker,side,_ = TRIANGLE.fullmatch(r["opening"]).groups()
+        ws.append([dt.date(),dt.time(),ticker,side,r["decision"],
+                   eastern(r["decided_ms"]) if r["decided_ms"] else None])
+        cells = [ws.cell(idx,j) for j in range(1,7)]
+        for cell,fmt in zip((cells[0],cells[1],cells[5]),("yyyy-mm-dd","hh:mm:ss","yyyy-mm-dd hh:mm:ss")):
+            cell.number_format = fmt
+        bg,fg = colors[r["decision"]]
+        cells[4].fill = PatternFill("solid",fgColor=bg)
+        cells[4].font = Font(bold=True,color=fg)
+        cells[3].font = Font(bold=True,color="166534" if side=="BUY" else "991B1B")
+    ws.auto_filter.ref = ws.dimensions
+    for i,width in enumerate([17,16,16,17,18,27],1):
+        ws.column_dimensions[get_column_letter(i)].width = width
+        header = ws.cell(1,i)
+        header.fill = PatternFill("solid",fgColor="153550")
+        header.font = Font(bold=True,color="FFFFFF")
+        header.alignment = Alignment(vertical="center")
+    ws.row_dimensions[1].height = 24
+    stream = io.BytesIO()
     wb.save(stream)
     return stream.getvalue()
 
 
 def current_status() -> str:
     with closing(db_connect()) as conn:
-        row = conn.execute("""SELECT COALESCE(ending,opening) FROM triangle
-            WHERE opening IS NOT NULL ORDER BY COALESCE(end_ms,start_ms) DESC,start_ms DESC LIMIT 1""").fetchone()
-    return "True Reversal M1 v3\n" + ("Latest event: " + row[0] if row else "Waiting for the first TradingView signal.")
+        row = conn.execute("SELECT opening FROM triangle WHERE opening IS NOT NULL ORDER BY start_ms DESC LIMIT 1").fetchone()
+    return "True Reversal M1 v3\n" + ("Latest signal: " + row[0] if row else "Waiting for the first TradingView signal.")
 
 
 def handle_telegram_update(data: dict) -> None:
@@ -359,8 +384,8 @@ def handle_telegram_update(data: dict) -> None:
             body = "Subscribed to True Reversal M1 alerts. Send /stop to unsubscribe.\n" + current_status()
         elif command == "/stop":
             conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat_id,))
-            conn.execute("DELETE FROM outbox WHERE chat_id=?", (chat_id,))
-            conn.execute("UPDATE triangle_posts SET stopped=1 WHERE chat_id=? AND reply IS NULL", (chat_id,))
+            conn.execute("DELETE FROM outbox WHERE chat_id=? AND id NOT LIKE 'tri:edit:%'", (chat_id,))
+            conn.execute("UPDATE triangle_posts SET stopped=1 WHERE chat_id=? AND original IS NULL", (chat_id,))
             body = "Unsubscribed. Send /start whenever you want signals again."
         elif not authorized:
             body = "Send /start to subscribe to free RSI alerts."
@@ -618,11 +643,16 @@ async def telegram_webhook(request: Request):
     content = await request.json()
     if isinstance(content, dict):
         if "callback_query" in content:
-            callback_id = (content["callback_query"] or {}).get("id")
+            callback = content["callback_query"] or {}
+            callback_id = callback.get("id")
             if isinstance(callback_id, str):
-                async with httpx.AsyncClient(timeout=4) as client:
-                    await client.post(f"https://api.telegram.org/bot{config.telegram_token}/answerCallbackQuery",
-                                      json={"callback_query_id":callback_id,"text":"This setup has ended."})
+                answer = decide(callback)
+                try:
+                    async with httpx.AsyncClient(timeout=4) as client:
+                        await client.post(f"https://api.telegram.org/bot{config.telegram_token}/answerCallbackQuery",
+                                          json={"callback_query_id":callback_id,"text":answer})
+                except httpx.HTTPError:
+                    LOG.warning("Callback acknowledgement failed")
         else:
             handle_telegram_update(content)
     return {"ok": True}

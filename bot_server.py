@@ -190,7 +190,7 @@ CLOCK = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"
 TRIANGLE = re.compile(rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL), ({CLOCK}) ET")
 FINISH = re.compile(rf"(EURUSD|EURJPY|USDJPY), (BUY|SELL) FINISHED, ({CLOCK}) ET, start ({CLOCK}) ET, ([0-9]{{1,10}})s")
 CHOICES = {"tr:a": "Accepted", "tr:c": "Canceled"}
-MARKS = {"Accepted": " ✅", "Canceled": " ❌", "Pending": ""}
+MARKS = {"Accepted": " ✅", "Canceled": " ❌", "Pending": "", "Sent": ""}
 
 
 def eastern_ms(clock: str) -> int:
@@ -380,14 +380,13 @@ async def deliver_triangle(client, endpoint, row):
                 conn.execute("DELETE FROM outbox WHERE id=?", (task,))
                 conn.commit()
                 return
-    buttons = [[{"text":"Accept","callback_data":"tr:a"},
-                {"text":"Cancel","callback_data":"tr:c"}]] if post["decision"]=="Pending" else []
-    payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"]),
-               "reply_markup":{"inline_keyboard":buttons}}
+    # New signals are notifications. Only older posts can have manual choices.
+    payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"])}
     if key.startswith("demo-"):
         payload["text"] = "🧪 TEST ONLY  •  " + payload["text"]
     if edit:
         payload["message_id"] = post["original"]
+        payload["reply_markup"] = {"inline_keyboard": []}
     if ending:
         stamp = datetime.fromtimestamp(post["end_ms"]/1000, NEW_YORK_TZ)
         payload = {"chat_id":chat, "text":f"END  •  {stamp:%H:%M:%S} ET\ncurrency confirmation lost",
@@ -420,12 +419,16 @@ async def deliver_triangle(client, endpoint, row):
             conn.execute("UPDATE triangle_posts SET reply=? WHERE id=? AND chat_id=?", (mid,key,chat))
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
         elif not edit:
-            conn.execute("UPDATE triangle_posts SET original=? WHERE id=? AND chat_id=?", (mid,key,chat))
+            conn.execute("""UPDATE triangle_posts SET original=?,
+                decision=CASE WHEN decision='Pending' THEN 'Sent' ELSE decision END
+                WHERE id=? AND chat_id=?""", (mid,key,chat))
             queue_end(conn,key,chat)
-        # A click during a pending keyboard update must still get its final edit.
-        conn.execute("""DELETE FROM outbox WHERE id=? AND EXISTS(
-            SELECT 1 FROM triangle_posts WHERE id=? AND chat_id=? AND decision=?)""",
-            (task,key,chat,post["decision"]))
+            conn.execute("DELETE FROM outbox WHERE id=?", (task,))
+        else:
+            # Preserve decisions made on pre-upgrade messages during an edit.
+            conn.execute("""DELETE FROM outbox WHERE id=? AND EXISTS(
+                SELECT 1 FROM triangle_posts WHERE id=? AND chat_id=? AND decision=?)""",
+                (task,key,chat,post["decision"]))
         conn.commit()
     LOG.info("Telegram Triangle %s %s", ("demo " if key.startswith("demo-") else "") + phase,"unchanged or unavailable" if noop else "delivered")
 
@@ -443,7 +446,8 @@ def excel_history(chat_id: int) -> bytes:
     ws.freeze_panes = "A2"
     ws.sheet_view.showGridLines = False
     ws.append(["Date (ET)", "Time (ET)", "Ticker", "Direction", "Status", "Decision time (ET)"])
-    colors = {"Accepted":("DCFCE7","166534"),"Canceled":("FEE2E2","991B1B"),"Pending":("FEF3C7","92400E")}
+    colors = {"Accepted":("DCFCE7","166534"),"Canceled":("FEE2E2","991B1B"),"Pending":("FEF3C7","92400E"),
+              "Sent":("DBEAFE","1E40AF")}
     for idx,r in enumerate(rows,2):
         dt = eastern(r["start_ms"])
         ticker,side,_ = TRIANGLE.fullmatch(r["opening"]).groups()

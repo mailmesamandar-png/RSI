@@ -380,8 +380,13 @@ async def deliver_triangle(client, endpoint, row):
                 conn.execute("DELETE FROM outbox WHERE id=?", (task,))
                 conn.commit()
                 return
-    # New signals are notifications. Only older posts can have manual choices.
     payload = {"chat_id":chat, "text":post_text(post["opening"],post["decision"])}
+    # Manual M15 trend review is per recipient. Keep older Sent records unchanged.
+    if phase == "start" and post["decision"] == "Pending":
+        payload["reply_markup"] = {"inline_keyboard": [[
+            {"text": "Accept", "callback_data": "tr:a"},
+            {"text": "Cancel", "callback_data": "tr:c"},
+        ]]}
     if key.startswith("demo-"):
         payload["text"] = "🧪 TEST ONLY  •  " + payload["text"]
     if edit:
@@ -419,9 +424,7 @@ async def deliver_triangle(client, endpoint, row):
             conn.execute("UPDATE triangle_posts SET reply=? WHERE id=? AND chat_id=?", (mid,key,chat))
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
         elif not edit:
-            conn.execute("""UPDATE triangle_posts SET original=?,
-                decision=CASE WHEN decision='Pending' THEN 'Sent' ELSE decision END
-                WHERE id=? AND chat_id=?""", (mid,key,chat))
+            conn.execute("UPDATE triangle_posts SET original=? WHERE id=? AND chat_id=?", (mid,key,chat))
             queue_end(conn,key,chat)
             conn.execute("DELETE FROM outbox WHERE id=?", (task,))
         else:

@@ -264,6 +264,85 @@ def trading_window(symbol: str, epoch_ms: int):
     return None
 
 
+# Private, clock-driven reminders. They never enter the trade or Excel tables.
+SESSION_OPENS = (
+    ("Tokyo", TOKYO_TZ, 9, "EURJPY • USDJPY"),
+    ("Frankfurt + London", FRANKFURT_TZ, 8, "EURUSD • EURJPY"),
+    ("New York", NEW_YORK_TZ, 8, "EURUSD • USDJPY"),
+)
+
+
+def due_alarm(now):
+    for name, zone, hour, pairs in SESSION_OPENS:
+        local = datetime.fromtimestamp(now, zone)
+        if local.weekday() >= 5:
+            continue
+        opening = local.replace(hour=hour, minute=0, second=0, microsecond=0)
+        due = int(opening.timestamp()) - 600
+        # A restart can catch up within the reminder minute only.
+        if due <= now < due + 60:
+            et = opening.astimezone(NEW_YORK_TZ)
+            return name, due, f"⏰ {name} in 10 min • {et:%H:%M} ET\n{pairs}"
+    return None
+
+
+async def send_due_alarm(client, endpoint, chat):
+    now = time.time()
+    alarm = due_alarm(now)
+    if alarm is None:
+        return
+    name, due, body = alarm
+    key = f"session_alarm:{chat}:{name}"
+    # Claim once per opening, including across concurrent workers and restarts.
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not is_authorized(conn, chat) or time.time() >= due + 60:
+            return
+        if not conn.execute("""INSERT INTO settings(key,value) VALUES(?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE CAST(settings.value AS INTEGER) < CAST(excluded.value AS INTEGER)""",
+                    (key, str(due))).rowcount:
+            return
+        conn.commit()
+    try:
+        response = await client.post(endpoint + "/sendMessage", json={
+            "chat_id": chat, "text": body, "disable_notification": False,
+        })
+        if response.status_code == 429 or response.status_code >= 500:
+            delay = 5
+            if response.status_code == 429:
+                delay = max(5, int(response.json().get("parameters", {}).get("retry_after", 5)))
+            if time.time() + delay < due + 60:
+                await asyncio.sleep(delay)
+                with closing(db_connect()) as conn:
+                    conn.execute("DELETE FROM settings WHERE key=? AND value=?", (key, str(due)))
+                    conn.commit()
+            LOG.warning("Session alarm deferred: %s", name)
+            return
+        response.raise_for_status()
+        if not response.json().get("ok"):
+            raise RuntimeError("Alarm delivery unconfirmed")
+        LOG.info("Session alarm delivered: %s", name)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # Connection failed before sending. Allow another attempt this minute.
+        with closing(db_connect()) as conn:
+            conn.execute("DELETE FROM settings WHERE key=? AND value=?", (key, str(due)))
+            conn.commit()
+        raise
+
+
+async def session_alarm_worker(chat):
+    endpoint = f"https://api.telegram.org/bot{config.telegram_token}"
+    async with httpx.AsyncClient(timeout=8) as client:
+        while True:
+            try:
+                await send_due_alarm(client, endpoint, chat)
+            except Exception as exc:
+                # An uncertain POST may already have reached Telegram.
+                LOG.warning("Session alarm unconfirmed (%s)", type(exc).__name__)
+            await asyncio.sleep(min(5.0, 60.0 - time.time() % 60))
+
+
 def can_open(symbol: str, start_ms: int) -> bool:
     window = trading_window(symbol, start_ms)
     return window is not None and window == trading_window(symbol, int(time.time()*1000))
@@ -727,9 +806,20 @@ async def lifespan(app: FastAPI):
     if telegram_ready:
         queue_private_demo()
     worker = asyncio.create_task(delivery_worker()) if telegram_ready else None
+    alarm_worker = None
+    recipient = os.getenv("SESSION_ALARM_CHAT_ID", "").strip()
+    if telegram_ready and re.fullmatch(r"[1-9][0-9]{0,15}", recipient) and int(recipient) < 2**52:
+        alarm_worker = asyncio.create_task(session_alarm_worker(int(recipient)))
+        LOG.info("Private session reminders enabled")
     try:
         yield
     finally:
+        if alarm_worker is not None:
+            alarm_worker.cancel()
+            try:
+                await alarm_worker
+            except asyncio.CancelledError:
+                pass
         if worker is not None:
             worker.cancel()
             try:

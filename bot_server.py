@@ -1,6 +1,7 @@
 """TradingView True Reversal M1 Triangle v3 alerts to Telegram. No trade execution."""
 from __future__ import annotations
 
+import fvg
 import asyncio
 import hmac
 import io
@@ -157,13 +158,14 @@ def initialize_db() -> None:
             conn.execute("DELETE FROM outbox WHERE id LIKE 'status:%' AND body LIKE '% FINISHED,%'")
         # Drain only obsolete tasks. Keep previous signal history and opt-ins.
         conn.execute("""DELETE FROM outbox WHERE id NOT LIKE 'tri:%'
-                     AND id NOT LIKE 'history:%' AND id NOT LIKE 'status:%'
+                     AND id NOT LIKE 'f5:%' AND id NOT LIKE 'history:%' AND id NOT LIKE 'status:%'
                      AND id NOT LIKE 'delete:%' AND id NOT LIKE 'delete_request:%'""")
         conn.execute("UPDATE scanner_setups SET state='retired' WHERE state IN ('waiting','pending','reversal_ready')")
         if not conn.execute("SELECT 1 FROM settings WHERE key='triangle_v3'").fetchone():
             conn.execute("DELETE FROM outbox WHERE id LIKE 'status:%'")
             conn.execute("INSERT INTO settings VALUES('triangle_v3','1')")
         conn.commit()
+        fvg.init(conn)
 
 
 def authorized_chats(conn: sqlite3.Connection) -> list[int]:
@@ -343,8 +345,8 @@ def accept_triangle(body: str) -> bool:
         if not conn.execute("UPDATE triangle SET opening=? WHERE id=? AND opening IS NULL",
                             (body,key)).rowcount:
             return False
-        conn.execute("INSERT INTO triangle_posts(id,chat_id) SELECT ?,chat_id FROM authorized_chats", (key,))
-        for chat in authorized_chats(conn):
+        conn.execute("INSERT INTO triangle_posts(id,chat_id) SELECT ?,chat_id FROM authorized_chats WHERE chat_id NOT IN (SELECT chat FROM fvg_users)", (key,))
+        for chat, in conn.execute("SELECT chat_id FROM triangle_posts WHERE id=?", (key,)):
             enqueue(conn, f"tri:start:{key}:{chat}", chat, body)
         conn.commit()
     LOG.info("Triangle %s %s start",symbol,side)
@@ -515,6 +517,8 @@ def excel_history(chat_id: int) -> bytes:
         header.font = Font(bold=True,color="FFFFFF")
         header.alignment = Alignment(vertical="center")
     ws.row_dimensions[1].height = 24
+    with closing(db_connect()) as db:
+        fvg.export(db, wb, chat_id)
     stream = io.BytesIO()
     wb.save(stream)
     return stream.getvalue()
@@ -561,7 +565,8 @@ def handle_telegram_update(data: dict) -> None:
                 )
                 authorized = True
                 LOG.info("New public subscriber registered")
-            body = "Subscribed to True Reversal M1 alerts. Send /stop to unsubscribe.\n" + current_status()
+            body = "M5 • Alarm 01:45 ET • /status for selection • /stop to unsubscribe."
+            fvg.menu(conn, chat_id, int(time.time()*1000))
         elif command == "/stop":
             conn.execute("DELETE FROM authorized_chats WHERE chat_id=?", (chat_id,))
             conn.execute("DELETE FROM outbox WHERE chat_id=? AND id NOT LIKE 'tri:edit:%'", (chat_id,))
@@ -570,13 +575,16 @@ def handle_telegram_update(data: dict) -> None:
         elif not authorized:
             body = "Send /start to subscribe to free RSI alerts."
         elif command == "/help":
-            body = "RSI Signaller commands: /start subscribe, /stop unsubscribe, /status latest signal, /history Excel history."
+            body = "M5 • /start subscribe • /status select or report • /history Excel • /stop unsubscribe. Wait for the next opportunity records a 1R loss."
         elif command == "/history" or text.strip() == HISTORY_BUTTON:
             enqueue(conn, f"history:{update_id}", chat_id, str(message_id))
             conn.commit()
             return
         else:
-            # The Current Status button and /status preserve existing behavior.
+            if command in ("/status", "/m5") or conn.execute("SELECT 1 FROM fvg_users WHERE chat=?", (chat_id,)).fetchone():
+                fvg.menu(conn, chat_id, int(time.time()*1000))
+                conn.commit()
+                return
             body = current_status()
 
         # The worker sends this report first; only then it deletes the
@@ -659,6 +667,15 @@ async def delivery_worker() -> None:
                             continue
 
                         payload = {"chat_id": row["chat_id"], "text": row["body"]}
+                        if task_id.startswith("f5:"):
+                            content = json.loads(row["body"])
+                            expiry = content.pop("expires")
+                            day, minute = fvg.window(int(time.time()*1000))
+                            with closing(db_connect()) as db, db:
+                                if not is_authorized(db,row["chat_id"]) or (expiry and (day != expiry or minute >= 660)):
+                                    db.execute("DELETE FROM outbox WHERE id=?", (task_id,))
+                                    continue
+                            payload.update(content)
                         if is_status:
                             with closing(db_connect()) as conn:
                                 if is_authorized(conn, row["chat_id"]):
@@ -768,14 +785,9 @@ async def lifespan(app: FastAPI):
     config = Config()
     initialize_db()
     telegram_ready = await configure_telegram()
-    if telegram_ready:
-        queue_private_demo()
+
     worker = asyncio.create_task(delivery_worker()) if telegram_ready else None
-    alarm_worker = None
-    recipient = os.getenv("SESSION_ALARM_CHAT_ID", "").strip()
-    if telegram_ready and re.fullmatch(r"[1-9][0-9]{0,15}", recipient) and int(recipient) < 2**52:
-        alarm_worker = asyncio.create_task(session_alarm_worker(int(recipient)))
-        LOG.info("Private session reminders enabled")
+    alarm_worker = asyncio.create_task(fvg.alarms(db_connect, LOG)) if telegram_ready else None
     try:
         yield
     finally:
@@ -801,7 +813,7 @@ app = FastAPI(title="RSI Signaller", docs_url=None, redoc_url=None, lifespan=lif
 async def health():
     with closing(db_connect()) as conn:
         count = conn.execute("SELECT COUNT(*) FROM authorized_chats").fetchone()[0]
-    return {"ok": True, "model": "TRUE_REVERSAL_M1_V3", "telegram_ready": telegram_ready, "paired_chats": count, "persistent_volume": config.database_path.resolve().is_relative_to(Path("/data")) if config else False}
+    return {"ok": True, "model": "FVG5", "telegram_ready": telegram_ready, "paired_chats": count, "persistent_volume": config.database_path.resolve().is_relative_to(Path("/data")) if config else False}
 
 
 @app.post("/tradingview/{secret}")
@@ -817,6 +829,11 @@ async def tradingview_webhook(secret: str, request: Request):
         raw = await request.body()
         if len(raw) > 8000:
             raise HTTPException(status_code=413, detail="Payload too large")
+        if raw.lstrip().startswith(b"{"):
+            with closing(db_connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                accepted = fvg.accept(db,json.loads(raw),int(time.time()*1000))
+            return {"ok":True, "accepted":accepted}
         return {"ok":True, "accepted":accept_triangle(raw.decode("utf-8").strip())}
     except ValueError as ex:
         LOG.warning("TradingView alert rejected: %s", type(ex).__name__)
@@ -839,7 +856,12 @@ async def telegram_webhook(request: Request):
             callback = content["callback_query"] or {}
             callback_id = callback.get("id")
             if isinstance(callback_id, str):
-                answer = decide(callback)
+                if str(callback.get("data","")).startswith("f5:"):
+                    with closing(db_connect()) as db, db:
+                        db.execute("BEGIN IMMEDIATE")
+                        answer = fvg.action(db, callback, int(time.time()*1000))
+                else:
+                    answer = decide(callback)
                 try:
                     async with httpx.AsyncClient(timeout=4) as client:
                         await client.post(f"https://api.telegram.org/bot{config.telegram_token}/answerCallbackQuery",
@@ -849,5 +871,3 @@ async def telegram_webhook(request: Request):
         else:
             handle_telegram_update(content)
     return {"ok": True}
-
-

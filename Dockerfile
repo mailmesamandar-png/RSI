@@ -2,5 +2,5 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot_server.py historical_scan.py setup_telegram_webhook.py .
+COPY fvg.py bot_server.py historical_scan.py setup_telegram_webhook.py .
 CMD ["uvicorn", "bot_server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]

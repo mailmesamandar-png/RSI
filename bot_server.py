@@ -31,8 +31,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 NEW_YORK_TZ = ZoneInfo("America/New_York")
 HISTORY_BUTTON = "📥 Excel History"
 BOT_USERNAME = "rsi_signaller_bot"
+RESET_BUTTON = "🔄 Reset"
 STATUS_KEYBOARD = {
-    "keyboard": [[{"text": HISTORY_BUTTON}]],
+    "keyboard": [[{"text": HISTORY_BUTTON}, {"text": RESET_BUTTON}]],
     "resize_keyboard": True,
     "one_time_keyboard": False,
     "is_persistent": True,
@@ -574,8 +575,13 @@ def handle_telegram_update(data: dict) -> None:
             body = "Unsubscribed. Send /start whenever you want signals again."
         elif not authorized:
             body = "Send /start to subscribe to free RSI alerts."
+        elif command == "/reset" or text.strip() == RESET_BUTTON:
+            if conn.execute("INSERT OR IGNORE INTO settings VALUES(?, '1')", (f"f5_reset_update:{update_id}",)).rowcount:
+                fvg.reset(conn, chat_id, int(time.time()*1000))
+            conn.commit()
+            return
         elif command == "/help":
-            body = "M5 • /start subscribe • /status select or report • /history Excel • /stop unsubscribe. Wait for the next opportunity records a 1R loss."
+            body = "M5 • /start subscribe • /reset clear selection • /status select or report • /history Excel • /stop unsubscribe. Wait for the next opportunity records a 1R loss."
         elif command == "/history" or text.strip() == HISTORY_BUTTON:
             enqueue(conn, f"history:{update_id}", chat_id, str(message_id))
             conn.commit()

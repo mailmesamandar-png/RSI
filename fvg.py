@@ -63,23 +63,45 @@ def outcomes(day, attempt):
             [("🔄 Wait for the next opportunity", f"{day}:sl:{attempt}")]]
 
 
+def revision(db, chat, day):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (f"f5_rev:{chat}:{day}",)).fetchone()
+    return row[0] if row else "0"
+
+
+def reset(db, chat, ms):
+    day, minute = window(ms)
+    r = state(db, chat, day)
+    if r and r["phase"] == "reported":
+        send(db, chat, "An entry is pending. Report its outcome first. Your history is unchanged.")
+    elif r and r["phase"] == "done":
+        send(db, chat, "Session complete. The next 01:45 ET alarm is still on.")
+    else:
+        db.execute("DELETE FROM fvg_days WHERE chat=? AND day=?", (chat, day))
+        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (f"f5_rev:{chat}:{day}", str(time.time_ns())))
+        db.execute("DELETE FROM outbox WHERE chat_id=? AND id LIKE 'f5:%' AND json_extract(body,'$.expires')=?", (chat, day))
+        send(db, chat, "✅ Setup reset • Daily alarm on at 01:45 ET • History preserved.")
+    menu(db, chat, ms)
+
+
 def menu(db, chat, ms, alarm=False):
     day, minute = window(ms)
     db.execute("INSERT OR IGNORE INTO fvg_users VALUES(?)", (chat,))
+    rev = revision(db, chat, day)
+    reset_row = [("🔄 Reset", f"{day}:reset:now:{rev}")]
     if not 105 <= minute < 660:
         send(db, chat, "M5 • Selection opens at 01:45 ET. Entries 02:00–11:00 ET.")
     else:
         r = state(db, chat, day)
         if not r:
             title = "⏰ Session opens at 02:00 ET. Choose one pair." if alarm else "M5 • Choose one pair"
-            send(db, chat, title, [[(p, day + ":pair:" + p) for p in PAIRS]],
+            send(db, chat, title, [[(p, f"{day}:pair:{p}:{rev}") for p in PAIRS]],
                  "alarm:" + day if alarm else None, day)
         elif not r["side"]:
             send(db, chat, r["pair"] + " • Choose direction",
-                 [[(s, day + ":side:" + s) for s in SIDES]], expires=day)
+                 [[(s, f"{day}:side:{s}:{rev}") for s in SIDES], reset_row], expires=day)
         elif r["phase"] == "waiting":
             send(db, chat, f"{r['pair']} {r['side']} • Waiting for M5 confirmation • 1:{r['attempt']+1}",
-                 outcomes(day,r["attempt"]), expires=day)
+                 outcomes(day,r["attempt"]) + [reset_row], expires=day)
         elif r["phase"] == "done":
             send(db, chat, "Today’s session is complete.")
     if not alarm:
@@ -97,9 +119,9 @@ def action(db, callback, ms):
     if not db.execute("SELECT 1 FROM authorized_chats WHERE chat_id=?", (chat,)).fetchone():
         return "Use /start first."
     parts = callback["data"].split(":")
-    if len(parts) != 4:
+    if len(parts) not in (4,5):
         return "Invalid button."
-    _, day, op, arg = parts
+    _, day, op, arg = parts[:4]
     today, minute = window(ms)
     active = day == today and 105 <= minute < 660
     r = state(db, chat, day)
@@ -119,10 +141,16 @@ def action(db, callback, ms):
             result += f"\nWaiting for {r['pair']} {r['side']} • 1:{int(arg)+2}"
         send(db, chat, day + " • " + result)
         return "Outcome recorded."
+    if day != today or (parts[4] if len(parts) == 5 else "0") != revision(db, chat, day):
+        return "Old setup. Use /status."
+    if op == "reset":
+        reset(db, chat, ms)
+        return "See current session."
     if not active:
         return "Selection closed."
     if op == "pair" and arg in PAIRS and not r:
-        db.execute("INSERT INTO fvg_days VALUES(?,?,?,NULL,'choosing',1,0)", (chat, day, arg))
+        n = db.execute("SELECT COALESCE(MAX(attempt),0)+1 FROM fvg_log WHERE chat=? AND day=?", (chat, day)).fetchone()[0]
+        db.execute("INSERT INTO fvg_days VALUES(?,?,?,NULL,'choosing',?,0)", (chat, day, arg, n))
     elif op == "side" and arg in SIDES and r and not r["side"]:
         db.execute("UPDATE fvg_days SET side=?,phase='waiting',armed=? WHERE chat=? AND day=?",
                    (arg, ms, chat, day))
@@ -213,3 +241,4 @@ def export(db, wb, chat):
             cell.font = Font(bold=True,color="FFFFFF")
             cell.fill = PatternFill("solid",fgColor="125968")
     wb.active = 0
+
